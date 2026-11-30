@@ -1,9 +1,9 @@
 """
 REAPER MCP server — entry point.
 
-Exposes REAPER (via the in-DAW Lua bridge) to Claude as an MCP server over
+Exposes REAPER (via the in-DAW Lua bridge) to AI agents as an MCP server over
 stdio. Tools are organized by domain in `server.tools.*`; each module exposes a
-`register(mcp)` function that hangs its tools off the shared FastMCP instance.
+`register(mcp)` function that hangs its tools off the shared MCPServer instance.
 
 Run directly for stdio:
     python -m server.app
@@ -22,7 +22,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from mcp.server.fastmcp import FastMCP  # noqa: E402
+from mcp.server import MCPServer  # noqa: E402
 
 from server.bridge_client import (  # noqa: E402
     BridgeError,
@@ -31,6 +31,7 @@ from server.bridge_client import (  # noqa: E402
     resolve_bridge_dir,
 )
 from server.tools import (  # noqa: E402
+    analysis,
     batch,
     editing,
     midi,
@@ -39,6 +40,7 @@ from server.tools import (  # noqa: E402
     render,
     tracks,
 )
+from server.tools._helpers import ANNOT_EVAL, ANNOT_READ_ONLY  # noqa: E402
 
 
 INSTRUCTIONS = """\
@@ -62,7 +64,7 @@ running — ask the user to launch REAPER and load the bridge script.
 """
 
 
-mcp = FastMCP("reaper", instructions=INSTRUCTIONS)
+mcp = MCPServer("reaper", instructions=INSTRUCTIONS)
 
 
 # ----------------------------------------------------------------------------
@@ -73,9 +75,10 @@ mcp = FastMCP("reaper", instructions=INSTRUCTIONS)
     description=(
         "Health check: confirm the REAPER bridge is running. "
         "Returns {pong: true, time: <reaper time>} on success."
-    )
+    ),
+    annotations=ANNOT_READ_ONLY,
 )
-async def ping() -> dict:
+async def ping() -> dict[str, Any]:
     return await bridge_ping()
 
 
@@ -85,7 +88,8 @@ async def ping() -> dict:
         "values you `return` are sent back as JSON. Use this for anything not "
         "covered by a typed tool. Example: `return reaper.GetNumTracks()`. "
         "If you pass `args`, it is exposed in the chunk as the variable `args`."
-    )
+    ),
+    annotations=ANNOT_EVAL,
 )
 async def reaper_eval(
     code: str,
@@ -100,9 +104,10 @@ async def reaper_eval(
     description=(
         "Print the bridge directory the Python side is using. Useful when "
         "diagnosing setup issues (it must match the Lua side)."
-    )
+    ),
+    annotations=ANNOT_READ_ONLY,
 )
-async def bridge_status() -> dict:
+async def bridge_status() -> dict[str, Any]:
     d, source = resolve_bridge_dir()
     try:
         info = await bridge_ping(timeout=2.0)
@@ -130,6 +135,7 @@ midi.register(mcp)
 mixing.register(mcp)
 render.register(mcp)
 batch.register(mcp)
+analysis.register(mcp)
 
 
 def main() -> None:

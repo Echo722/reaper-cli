@@ -4,20 +4,24 @@ relative to the item start, which is the most musical unit."""
 
 from __future__ import annotations
 
-from mcp.server.fastmcp import FastMCP
+from typing import Any
+
+from mcp.server import MCPServer
 
 from server.bridge_client import eval_lua
+from server.tools._helpers import ANNOT_MUTATE_ADDITIVE, ANNOT_MUTATE_IDEMPOTENT, ToolValueError
 
 
-def register(mcp: FastMCP) -> None:
+def register(mcp: MCPServer) -> None:
 
     @mcp.tool(
         description=(
             "Insert an empty MIDI item on a track, spanning [start_sec, end_sec]. "
             "Returns the item index on the track."
-        )
+        ),
+        annotations=ANNOT_MUTATE_ADDITIVE,
     )
-    async def insert_midi_item(track_index: int, start_sec: float, end_sec: float) -> dict:
+    async def insert_midi_item(track_index: int, start_sec: float, end_sec: float) -> dict[str, Any]:
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at " .. args[1]) end
@@ -43,13 +47,14 @@ def register(mcp: FastMCP) -> None:
             "{pitch: 0..127, start_qn: float, length_qn: float, "
             "velocity?: 1..127 (default 96), channel?: 0..15 (default 0)}. "
             "Positions are quarter-notes relative to the item start."
-        )
+        ),
+        annotations=ANNOT_MUTATE_ADDITIVE,
     )
     async def insert_midi_notes(
         track_index: int,
         item_index: int,
-        notes: list[dict],
-    ) -> dict:
+        notes: list[dict[str, Any]],
+    ) -> dict[str, Any]:
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at " .. args[1]) end
@@ -86,13 +91,14 @@ def register(mcp: FastMCP) -> None:
             "`chords`: [{root: 0..11 (C=0), type: 'maj'|'min'|'7'|'maj7'|'min7'|'dim'|'aug', "
             "duration_qn: float, octave?: int (default 4)}]. "
             "Notes are placed back-to-back starting at item start (start_sec)."
-        )
+        ),
+        annotations=ANNOT_MUTATE_ADDITIVE,
     )
     async def create_chord_progression(
         track_index: int,
         start_sec: float,
-        chords: list[dict],
-    ) -> dict:
+        chords: list[dict[str, Any]],
+    ) -> dict[str, Any]:
         code = r"""
             local CHORD_INTERVALS = {
                 maj   = {0, 4, 7},
@@ -143,14 +149,19 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool(
         description=(
             "Quantize note positions in the active MIDI take of the item at "
-            "(track_index, item_index) to `grid_qn` quarter notes. "
+            "(track_index, item_index) to `grid_qn` quarter notes (> 0). "
             "Pass 0.25 for 16th-note grid, 0.5 for 8ths, 1.0 for quarters."
-        )
+        ),
+        annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
-    async def quantize_midi_item(track_index: int, item_index: int, grid_qn: float) -> dict:
+    async def quantize_midi_item(track_index: int, item_index: int, grid_qn: float) -> dict[str, Any]:
+        if grid_qn <= 0:
+            raise ToolValueError(f"grid_qn must be > 0 (got {grid_qn})")
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
+            if not tr then error("no track at " .. args[1]) end
             local item = reaper.GetTrackMediaItem(tr, args[2])
+            if not item then error("no item " .. args[2] .. " on track " .. args[1]) end
             local take = reaper.GetActiveTake(item)
             if not take or not reaper.TakeIsMIDI(take) then error("not a MIDI item") end
 
@@ -178,5 +189,5 @@ def register(mcp: FastMCP) -> None:
         return await eval_lua(
             code,
             args=[track_index, item_index, grid_qn],
-            label=f"quantize 1/{int(round(1/grid_qn))} qn",
+            label=f"quantize 1/{round(1 / grid_qn, 4)} qn",
         )

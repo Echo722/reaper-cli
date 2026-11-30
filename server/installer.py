@@ -133,3 +133,45 @@ def install_bridge(
         print("     (re-run `install-bridge --autostart` to make this automatic)")
     print("  2. Verify with: reaper-mcp-bridge doctor")
     return data_dir
+
+
+SKILL_NAME = "reaper-mcp-bridge"
+SKILL_TARGETS = ("agents", "antigravity", "claude", "codex", "cursor", "gemini")
+
+
+def skill_target_dir(target: str) -> Path:
+    """Resolve the global skills root directory for a supported agent target."""
+    home = Path.home()
+    targets = {
+        "agents":      home / ".agents" / "skills",
+        "antigravity": home / ".gemini" / "config" / "skills",
+        "claude":      home / ".claude" / "skills",
+        "codex":       home / ".codex" / "skills",
+        "cursor":      home / ".cursor" / "skills",
+        "gemini":      home / ".gemini" / "skills",
+    }
+    if target not in targets:
+        raise InstallError(
+            f"unknown skill target {target!r}; choose from {sorted(targets)}"
+        )
+    return targets[target]
+
+
+def install_skill(
+    target: str = "agents",
+    skills_dir: str | None = None,
+) -> Path:
+    """Install the bundled SKILL.md into an agent's skills directory."""
+    root = Path(skills_dir) if skills_dir else skill_target_dir(target)
+    dst = root / SKILL_NAME / "SKILL.md"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    src = resources.files("server").joinpath("skill_data", "SKILL.md")
+    dst.write_bytes(src.read_bytes())
+
+    print(f"installed skill : {dst}")
+    print()
+    print("Next steps:")
+    print("  1. Make sure the bridge is running: reaper-mcp-bridge doctor")
+    print("  2. Start a new agent session so the skill is discovered.")
+    return dst

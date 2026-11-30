@@ -18,13 +18,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mcp.server.mcpserver.exceptions import ToolError
+
 
 BRIDGE_DATA_DIRNAME = "reaper_mcp_bridge_data"
 DEFAULT_TIMEOUT = 30.0  # seconds
 POLL_INTERVAL = 0.05    # 50 ms
 
 
-class BridgeError(RuntimeError):
+class BridgeError(ToolError, RuntimeError):
     """Raised when the bridge returns ok=false or never responds."""
 
 

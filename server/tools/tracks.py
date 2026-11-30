@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
-from mcp.server.fastmcp import FastMCP
+from typing import Any
+
+from mcp.server import MCPServer
 
 from server.bridge_client import eval_lua
-from server.tools._helpers import lua_color
+from server.tools._helpers import (
+    ANNOT_DESTRUCTIVE,
+    ANNOT_MUTATE_ADDITIVE,
+    ANNOT_MUTATE_IDEMPOTENT,
+    clamp_rgb,
+)
 
 
-def register(mcp: FastMCP) -> None:
+def register(mcp: MCPServer) -> None:
 
     @mcp.tool(
         description=(
             "Add a new track. `name` is optional. `position` is the 0-based "
             "index where to insert; -1 (default) appends at the end. "
             "Returns {index, name}."
-        )
+        ),
+        annotations=ANNOT_MUTATE_ADDITIVE,
     )
-    async def add_track(name: str = "", position: int = -1) -> dict:
+    async def add_track(name: str = "", position: int = -1) -> dict[str, Any]:
         code = r"""
             local name = args[1]
             local pos  = args[2]
@@ -33,8 +41,11 @@ def register(mcp: FastMCP) -> None:
         """
         return await eval_lua(code, args=[name, position], label=f"add_track {name}".strip())
 
-    @mcp.tool(description="Delete a track by 0-based index.")
-    async def delete_track(index: int) -> dict:
+    @mcp.tool(
+        description="Delete a track by 0-based index.",
+        annotations=ANNOT_DESTRUCTIVE,
+    )
+    async def delete_track(index: int) -> dict[str, Any]:
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at index " .. args[1]) end
@@ -43,8 +54,11 @@ def register(mcp: FastMCP) -> None:
         """
         return await eval_lua(code, args=[index], label=f"delete_track {index}")
 
-    @mcp.tool(description="Rename a track.")
-    async def rename_track(index: int, name: str) -> dict:
+    @mcp.tool(
+        description="Rename a track.",
+        annotations=ANNOT_MUTATE_IDEMPOTENT,
+    )
+    async def rename_track(index: int, name: str) -> dict[str, Any]:
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at index " .. args[1]) end
@@ -57,9 +71,10 @@ def register(mcp: FastMCP) -> None:
         description=(
             "Set track volume in dB. Use -150 for -inf (silent). 0 = unity. "
             "Typical mix range: -60..+12."
-        )
+        ),
+        annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
-    async def set_track_volume_db(index: int, db: float) -> dict:
+    async def set_track_volume_db(index: int, db: float) -> dict[str, Any]:
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at index " .. args[1]) end
@@ -70,8 +85,11 @@ def register(mcp: FastMCP) -> None:
         """
         return await eval_lua(code, args=[index, db], label=f"set_track_volume {db}dB")
 
-    @mcp.tool(description="Set track pan. -1.0 = full left, 0 = center, 1.0 = full right.")
-    async def set_track_pan(index: int, pan: float) -> dict:
+    @mcp.tool(
+        description="Set track pan. -1.0 = full left, 0 = center, 1.0 = full right.",
+        annotations=ANNOT_MUTATE_IDEMPOTENT,
+    )
+    async def set_track_pan(index: int, pan: float) -> dict[str, Any]:
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at index " .. args[1]) end
@@ -81,8 +99,11 @@ def register(mcp: FastMCP) -> None:
         """
         return await eval_lua(code, args=[index, pan], label=f"set_track_pan {pan}")
 
-    @mcp.tool(description="Mute or unmute a track.")
-    async def set_track_mute(index: int, muted: bool) -> dict:
+    @mcp.tool(
+        description="Mute or unmute a track.",
+        annotations=ANNOT_MUTATE_IDEMPOTENT,
+    )
+    async def set_track_mute(index: int, muted: bool) -> dict[str, Any]:
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at index " .. args[1]) end
@@ -91,8 +112,11 @@ def register(mcp: FastMCP) -> None:
         """
         return await eval_lua(code, args=[index, muted], label="mute" if muted else "unmute")
 
-    @mcp.tool(description="Solo or unsolo a track.")
-    async def set_track_solo(index: int, soloed: bool) -> dict:
+    @mcp.tool(
+        description="Solo or unsolo a track.",
+        annotations=ANNOT_MUTATE_IDEMPOTENT,
+    )
+    async def set_track_solo(index: int, soloed: bool) -> dict[str, Any]:
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at index " .. args[1]) end
@@ -101,8 +125,11 @@ def register(mcp: FastMCP) -> None:
         """
         return await eval_lua(code, args=[index, soloed], label="solo" if soloed else "unsolo")
 
-    @mcp.tool(description="Arm or disarm a track for recording.")
-    async def set_track_record_arm(index: int, armed: bool) -> dict:
+    @mcp.tool(
+        description="Arm or disarm a track for recording.",
+        annotations=ANNOT_MUTATE_IDEMPOTENT,
+    )
+    async def set_track_record_arm(index: int, armed: bool) -> dict[str, Any]:
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at index " .. args[1]) end
@@ -114,20 +141,23 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool(
         description=(
             "Set track color. r/g/b each 0..255. Use r=g=b=0 to clear (revert to default)."
-        )
+        ),
+        annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
-    async def set_track_color(index: int, r: int, g: int, b: int) -> dict:
-        if r == 0 and g == 0 and b == 0:
-            color = 0
-        else:
-            color = lua_color(r, g, b)
+    async def set_track_color(index: int, r: int, g: int, b: int) -> dict[str, Any]:
+        cr, cg, cb = clamp_rgb(r, g, b)
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at index " .. args[1]) end
-            reaper.SetTrackColor(tr, args[2])
-            return { index = args[1], color = args[2] }
+            local r, g, b = args[2], args[3], args[4]
+            local color = 0
+            if r ~= 0 or g ~= 0 or b ~= 0 then
+                color = reaper.ColorToNative(r, g, b) | 0x1000000
+            end
+            reaper.SetTrackColor(tr, color)
+            return { index = args[1], color = color, rgb = (color ~= 0) and { r, g, b } or nil }
         """
-        return await eval_lua(code, args=[index, color], label="set_track_color")
+        return await eval_lua(code, args=[index, cr, cg, cb], label="set_track_color")
 
     @mcp.tool(
         description=(
@@ -137,9 +167,10 @@ def register(mcp: FastMCP) -> None:
             "-1 = end of one folder, -2 = end of two folders, etc. "
             "Use this to group tracks: e.g. set depth=1 on a 'Drums' track and "
             "depth=-1 on the last child."
-        )
+        ),
+        annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
-    async def set_track_folder_depth(index: int, depth: int) -> dict:
+    async def set_track_folder_depth(index: int, depth: int) -> dict[str, Any]:
         code = r"""
             local tr = reaper.GetTrack(0, args[1])
             if not tr then error("no track at index " .. args[1]) end
@@ -152,9 +183,10 @@ def register(mcp: FastMCP) -> None:
         description=(
             "Select tracks by index list (replacing any previous selection). "
             "Pass [] to clear selection."
-        )
+        ),
+        annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
-    async def select_tracks(indices: list[int]) -> dict:
+    async def select_tracks(indices: list[int]) -> dict[str, Any]:
         code = r"""
             -- clear selection
             local n = reaper.CountTracks(0)

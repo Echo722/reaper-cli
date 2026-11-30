@@ -4,21 +4,23 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
 
 from server.bridge_client import eval_lua
+from server.tools._helpers import ANNOT_DESTRUCTIVE, ANNOT_READ_ONLY
 
 
-def register(mcp: FastMCP) -> None:
+def register(mcp: MCPServer) -> None:
 
     @mcp.tool(
         description=(
             "Get an overview of the current REAPER project: file path, sample "
             "rate, length in seconds, play state, track count, region count, "
             "marker count, time selection. Call this first to orient yourself."
-        )
+        ),
+        annotations=ANNOT_READ_ONLY,
     )
-    async def get_project_info() -> dict:
+    async def get_project_info() -> dict[str, Any]:
         code = r"""
             local proj = 0  -- current project
             local _, path = reaper.EnumProjects(-1, "")
@@ -47,10 +49,11 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool(
         description=(
             "List all tracks with index, name, volume (dB), pan (-1..1), mute, "
-            "solo, record arm, color (RGB or 0 if none), item count, FX names."
-        )
+            "solo, record arm, color (RGB or null if none), item count, FX names."
+        ),
+        annotations=ANNOT_READ_ONLY,
     )
-    async def list_tracks() -> list[dict]:
+    async def list_tracks() -> list[dict[str, Any]]:
         code = r"""
             local out = {}
             local n = reaper.CountTracks(0)
@@ -75,7 +78,7 @@ def register(mcp: FastMCP) -> None:
                 out[i + 1] = {
                     index = i,
                     name = name,
-                    volume_db = (vol > 0) and (20 * math.log(vol) / math.log(10)) or -150,
+                    volume_db = (vol > 0) and (20 * math.log(vol, 10)) or -150,
                     pan = pan,
                     muted = mute,
                     soloed = solo,
@@ -91,9 +94,10 @@ def register(mcp: FastMCP) -> None:
         return await eval_lua(code, label="list_tracks", undo=False)
 
     @mcp.tool(
-        description="List all regions in the project: {index, name, start_sec, end_sec, color_rgb}."
+        description="List all regions in the project: {enum_index, index, name, start_sec, end_sec, color_rgb}.",
+        annotations=ANNOT_READ_ONLY,
     )
-    async def list_regions() -> list[dict]:
+    async def list_regions() -> list[dict[str, Any]]:
         code = r"""
             local out = {}
             local _, num_markers, num_regions = reaper.CountProjectMarkers(0)
@@ -119,9 +123,10 @@ def register(mcp: FastMCP) -> None:
         return await eval_lua(code, label="list_regions", undo=False)
 
     @mcp.tool(
-        description="List all markers (not regions): {enum_index, index, name, time_sec, color_rgb}."
+        description="List all markers (not regions): {enum_index, index, name, time_sec, color_rgb}.",
+        annotations=ANNOT_READ_ONLY,
     )
-    async def list_markers() -> list[dict]:
+    async def list_markers() -> list[dict[str, Any]]:
         code = r"""
             local out = {}
             local _, num_markers, num_regions = reaper.CountProjectMarkers(0)
@@ -144,9 +149,97 @@ def register(mcp: FastMCP) -> None:
         return await eval_lua(code, label="list_markers", undo=False)
 
     @mcp.tool(
-        description="Save the current project to a specific path (.rpp). Creates parent dirs if needed."
+        description=(
+            "List media items in the project. Pass `track_index` (>=0) to limit "
+            "to one track or -1 (default) for all tracks. Set `selected_only=true` "
+            "to return only selected items."
+        ),
+        annotations=ANNOT_READ_ONLY,
     )
-    async def save_project_as(path: str) -> dict:
+    async def list_items(
+        track_index: int = -1,
+        selected_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        code = r"""
+            local ti_arg = args[1]
+            local sel_only = args[2]
+            local out = {}
+
+            local function collect_track(tr, ti)
+                local _, tr_name = reaper.GetTrackName(tr)
+                local n_items = reaper.CountTrackMediaItems(tr)
+                for ii = 0, n_items - 1 do
+                    local item = reaper.GetTrackMediaItem(tr, ii)
+                    local selected = reaper.IsMediaItemSelected(item)
+                    if (not sel_only) or selected then
+                        local pos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
+                        local len = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+                        local muted = reaper.GetMediaItemInfo_Value(item, "B_MUTE") == 1
+                        local fi = reaper.GetMediaItemInfo_Value(item, "D_FADEINLEN")
+                        local fo = reaper.GetMediaItemInfo_Value(item, "D_FADEOUTLEN")
+                        local item_vol = reaper.GetMediaItemInfo_Value(item, "D_VOL")
+
+                        local take = reaper.GetActiveTake(item)
+                        local name = ""
+                        local is_midi = false
+                        local source_file = ""
+                        local eff_vol = item_vol
+                        if take then
+                            name = reaper.GetTakeName(take)
+                            is_midi = reaper.TakeIsMIDI(take)
+                            eff_vol = item_vol * math.abs(reaper.GetMediaItemTakeInfo_Value(take, "D_VOL"))
+                            if not is_midi then
+                                local src = reaper.GetMediaItemTake_Source(take)
+                                if src then
+                                    source_file = reaper.GetMediaSourceFileName(src) or ""
+                                end
+                            end
+                        end
+
+                        out[#out + 1] = {
+                            track_index = ti,
+                            track_name = tr_name,
+                            item_index = ii,
+                            name = name,
+                            pos_sec = pos,
+                            length_sec = len,
+                            end_sec = pos + len,
+                            muted = muted,
+                            selected = selected,
+                            volume_db = (eff_vol > 0) and (20 * math.log(eff_vol, 10)) or -150,
+                            fade_in_sec = fi,
+                            fade_out_sec = fo,
+                            is_midi = is_midi,
+                            source_file = source_file,
+                        }
+                    end
+                end
+            end
+
+            if ti_arg >= 0 then
+                local tr = reaper.GetTrack(0, ti_arg)
+                if not tr then error("no track at index " .. ti_arg) end
+                collect_track(tr, ti_arg)
+            else
+                local n_tracks = reaper.CountTracks(0)
+                for ti = 0, n_tracks - 1 do
+                    collect_track(reaper.GetTrack(0, ti), ti)
+                end
+            end
+            return out
+        """
+        return await eval_lua(
+            code,
+            args=[track_index, selected_only],
+            label="list_items",
+            undo=False,
+        )
+
+    @mcp.tool(
+        description="Save the current project to a specific path (.rpp). Creates parent dirs if needed.",
+        annotations=ANNOT_DESTRUCTIVE,
+    )
+    async def save_project_as(path: str) -> dict[str, Any]:
         code = r"""
             local p = args[1]
             -- Make sure directory exists
@@ -161,9 +254,10 @@ def register(mcp: FastMCP) -> None:
         description=(
             "Create a brand-new empty project in a new tab and switch to it. "
             "Does NOT save the previous project."
-        )
+        ),
+        annotations=ANNOT_DESTRUCTIVE,
     )
-    async def new_project() -> dict:
+    async def new_project() -> dict[str, Any]:
         code = r"""
             -- 40859 = New project tab
             reaper.Main_OnCommand(40859, 0)

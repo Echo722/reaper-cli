@@ -1,6 +1,6 @@
 [project]
 name = "reaper-mcp-bridge"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP server that lets AI agents (Claude, Codex, ...) control the REAPER DAW via an in-REAPER Lua file bridge"
 readme = "README.md"
 license = "MIT"
@@ -21,8 +21,7 @@ classifiers = [
     "Topic :: Multimedia :: Sound/Audio",
 ]
 dependencies = [
-    # mcp 2.x renamed FastMCP to MCPServer; stay on the 1.x API until migrated.
-    "mcp>=1.27,<2",
+    "mcp>=2.2,<3",
 ]
 
 [project.urls]
@@ -41,4 +40,4 @@ where = ["."]
 include = ["server*"]
 
 [tool.setuptools.package-data]
-server = ["bridge_lua/*.lua"]
+server = ["bridge_lua/*.lua", "skill_data/SKILL.md"]

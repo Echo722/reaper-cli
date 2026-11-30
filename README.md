@@ -2,13 +2,13 @@
 
 [中文文档](README.zh-CN.md)
 
-Control [REAPER](https://www.reaper.fm/) from AI agents — Claude (Desktop / Code), Codex, or any MCP-capable client. Build projects, manage tracks, record and edit, write MIDI, mix, render, batch-rename/export — by talking to your agent in plain language.
+Control [REAPER](https://www.reaper.fm/) from AI agents — Claude (Desktop / Code), Codex, or any MCP-capable client. Build projects, manage tracks, record and edit, write MIDI, mix, run loudness QC, render, and batch-rename/export — either over MCP or via the zero-overhead CLI + Skill workflow.
 
 ```
-Claude / Codex / any MCP client
-        │  MCP (stdio, JSON-RPC) — agent spawns the server as a subprocess
+Claude / Codex / any MCP client (or shell agent via CLI + SKILL.md)
+        │  MCP (stdio, JSON-RPC)  ──or──  reaper-mcp-bridge tools / call / eval
         ▼
-Python MCP server  (this package)
+Python server / CLI  (this package, mcp >= 2.2)
         │  file IPC: writes <id>.req.json / reads <id>.res.json
         ▼
 Lua bridge script  (resident inside REAPER via reaper.defer)
@@ -20,9 +20,12 @@ REAPER
 Design highlights:
 
 - **No extra moving parts** — no reapy, no network ports, no firewall prompts. The Python server and REAPER talk through JSON files in a directory.
+- **Two modes of use**:
+  - **MCP stdio server** (`reaper-mcp-bridge`) with `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) so clients can auto-approve read-only inspections while gating destructive actions;
+  - **CLI + Skill mode** (`reaper-mcp-bridge tools` / `call` / `eval` + [skills/reaper-mcp-bridge/SKILL.md](skills/reaper-mcp-bridge/SKILL.md)) for zero idle context token overhead when you only automate REAPER occasionally.
 - **Two layers of tools**:
-  - ~50 typed, discoverable, undo-friendly tools (tracks / editing / MIDI / mixing / rendering / batch);
-  - `reaper_eval` as an escape hatch — the agent can run arbitrary Lua inside REAPER for anything not covered.
+  - ~50+ typed, discoverable, undo-friendly tools (project / tracks / editing / MIDI / mixing / render / batch / audio QC);
+  - `reaper_eval` (`eval` in CLI) as an escape hatch — run arbitrary Lua inside REAPER for anything not covered.
 - **Undoable** — every mutating tool is wrapped in a single REAPER undo block. Ctrl+Z works, and tool names show up in REAPER's undo history.
 
 ## Quick start
@@ -59,7 +62,9 @@ Verify end-to-end:
 reaper-mcp-bridge doctor
 ```
 
-### 3. Register the server with your agent (once per client)
+### 3. Register the server (or use CLI + Skill mode)
+
+#### Option A: Register as an MCP stdio server
 
 **Claude Code**
 
@@ -76,13 +81,54 @@ claude mcp add --scope user reaper -- reaper-mcp-bridge
 command = "reaper-mcp-bridge"
 ```
 
-Any other MCP client that supports stdio servers works the same way: the command is `reaper-mcp-bridge`, with no arguments. If a client can't find it, give it the full path; `uv tool dir --bin` prints the folder it lives in.
+**Google Antigravity** — add to `~/.gemini/config/mcp_config.json` (inspectable in the UI under **Additional Options (...) > MCP Servers**):
+
+```json
+{
+  "mcpServers": {
+    "reaper": {
+      "command": "reaper-mcp-bridge"
+    }
+  }
+}
+```
+
+**Cursor** — add the same `"reaper"` block under `"mcpServers"` in `~/.cursor/mcp.json` (global) or `<project>/.cursor/mcp.json` (project).
+
+**Gemini CLI** — add the same `"reaper"` block under `"mcpServers"` in `~/.gemini/settings.json` (verify inside a session with `/mcp`).
+
+**Any other stdio MCP client** (VS Code extensions such as Cline / Roo Code, OpenCode, etc.) — configure a stdio server with command `reaper-mcp-bridge` and no arguments. If a GUI client doesn't inherit your shell `PATH`, give it the full executable path (`uv tool dir --bin` prints the folder it lives in).
+
+#### Option B: CLI + Skill mode (zero idle context overhead)
+
+For coding agents with shell access (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, etc.), you can skip keeping 50+ MCP tool schemas in context on every turn and install the bundled [skills/reaper-mcp-bridge/SKILL.md](skills/reaper-mcp-bridge/SKILL.md) with one command:
+
+```sh
+reaper-mcp-bridge install-skill                      # ~/.agents/skills/ (default: Antigravity, Codex, OpenCode, etc.)
+reaper-mcp-bridge install-skill --target antigravity # ~/.gemini/config/skills/
+reaper-mcp-bridge install-skill --target claude      # ~/.claude/skills/
+reaper-mcp-bridge install-skill --target cursor      # ~/.cursor/skills/
+reaper-mcp-bridge install-skill --target gemini      # ~/.gemini/skills/
+reaper-mcp-bridge install-skill --dir /custom/skills # custom directory
+```
+
+Then drive REAPER from any folder via the CLI:
+
+```sh
+reaper-mcp-bridge tools
+reaper-mcp-bridge call get_project_info
+reaper-mcp-bridge call measure_items_loudness '{"check_silence": true}'
+reaper-mcp-bridge eval "return reaper.GetNumTracks()" --no-undo
+```
+
+> **Windows PowerShell tip:** PowerShell 5.1 strips unescaped inner double quotes when calling native `.exe` tools — either pipe JSON via stdin (`'{"check_silence": true}' | reaper-mcp-bridge call measure_items_loudness --args-file -`) or escape quotes (`'{\"check_silence\": true}'`).
 
 ### 4. Use it
 
 Open REAPER, then ask your agent things like:
 
 - "Look at the current project: list all tracks and describe the structure."
+- "Measure loudness and true peak across all items and flag any clipping or silent items."
 - "Create a track called Drums and color it dark red."
 - "Insert a 4-bar C–Am–F–G progression on track 0, one chord per bar."
 - "Rename all regions to `Take_$num` starting from 01."
@@ -111,13 +157,14 @@ To update, run the same command with `--reinstall` added. Everything else in [Qu
 | Domain | Tools |
 |--------|-------|
 | Diagnostics | `ping`, `bridge_status`, `reaper_eval` |
-| Project | `get_project_info`, `list_tracks`, `list_regions`, `list_markers`, `new_project`, `save_project_as` |
+| Project | `get_project_info`, `list_tracks`, `list_regions`, `list_markers`, `list_items`, `new_project`, `save_project_as` |
 | Tracks | `add_track`, `delete_track`, `rename_track`, `set_track_volume_db`, `set_track_pan`, `set_track_mute`, `set_track_solo`, `set_track_record_arm`, `set_track_color`, `set_track_folder_depth`, `select_tracks` |
 | Record / edit | `play`, `stop`, `record`, `set_cursor`, `set_time_selection`, `clear_time_selection`, `split_items_at_time`, `move_selected_items`, `set_selected_item_fades`, `glue_selected_items`, `set_record_input`, `select_items_on_track` |
 | MIDI | `insert_midi_item`, `insert_midi_notes`, `create_chord_progression`, `quantize_midi_item` |
 | Mixing | `add_fx`, `remove_fx`, `list_fx`, `set_fx_param`, `set_fx_enabled`, `set_master_volume_db` |
 | Render | `render_with_current_settings`, `render`, `get_render_settings` |
-| Batch | `batch_rename_items`, `batch_rename_regions`, `batch_export_regions`, `normalize_loudness`, `apply_template` |
+| Batch | `batch_rename_items`, `batch_rename_regions`, `rename_regions`, `batch_export_regions`, `normalize_loudness`, `apply_template` |
+| Analysis / QC | `measure_items_loudness` |
 
 `reaper_eval` covers anything else via the [ReaScript API](https://www.reaper.fm/sdk/reascript/reascripthelp.html).
 
@@ -153,12 +200,15 @@ Repo layout:
 
 ```
 server/
-  app.py            # FastMCP entry point (tool registration)
-  cli.py            # console entry: serve / install-bridge / doctor
-  installer.py      # cross-platform Lua bridge installer
+  app.py            # MCPServer entry point (tool registration, mcp >= 2.2)
+  cli.py            # console entry: serve / install-bridge / install-skill / doctor / tools / call / eval
+  installer.py      # cross-platform Lua bridge & skill installer
   bridge_client.py  # file IPC client + bridge dir resolution
   bridge_lua/       # the Lua side (shipped as package data)
-  tools/            # typed tools by domain
+  skill_data/       # bundled SKILL.md (shipped as package data for `install-skill`)
+  tools/            # typed tools by domain (incl. analysis.py)
+skills/
+  reaper-mcp-bridge/SKILL.md  # agent skill for CLI + Lua eval workflow
 examples/           # MCP client config templates
 tests/
 ```

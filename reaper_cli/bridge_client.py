@@ -4,16 +4,28 @@ File-based IPC client to the in-REAPER Lua bridge.
 Writes <id>.req.json into the bridge dir (atomically), polls for <id>.res.json,
 returns the decoded payload. Sync impl exposed as `call_sync`; an async wrapper
 `call` runs it in a thread for async tool handlers.
+
+Supports:
+  - Per-call / context-var / env-var target project routing (`--project` /
+    `REAPER_CLI_PROJECT`) via protocol kind `eval_project` so outdated bridges
+    reject targeted calls cleanly instead of silently mutating the active tab.
+  - State-aware waiting via `bridge_state.json`: fast-fails when the bridge is
+    stopped or has a stale idle heartbeat (e.g. REAPER closed or blocked on an
+    idle modal popup), and extends queue wait time when REAPER's main thread is
+    synchronously busy executing another request (e.g. `42230` rendering).
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import json
 import os
 import sys
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,9 +34,23 @@ from reaper_cli.registry import ToolError
 
 
 BRIDGE_DATA_DIRNAME = "reaper_cli_bridge_data"
+BRIDGE_STATE_FILENAME = "bridge_state.json"
 BRIDGE_ENV_VAR = "REAPER_CLI_BRIDGE_DIR"
-DEFAULT_TIMEOUT = 30.0  # seconds
-POLL_INTERVAL = 0.05    # 50 ms
+PROJECT_ENV_VAR = "REAPER_CLI_PROJECT"
+
+DEFAULT_TIMEOUT = 30.0          # seconds for own execution
+POLL_INTERVAL = 0.05            # 50 ms
+STALE_HEARTBEAT_SEC = 8.0       # idle heartbeat older than this => dead / modal-blocked
+FAST_FAIL_GRACE_SEC = 2.0       # wait at least this long before declaring stale/stopped
+MAX_BUSY_WAIT_SEC = 600.0       # max queue wait while bridge is busy on another request
+
+
+_UNSET = object()
+_IGNORE_PROJECT = object()
+_project_ctx: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "reaper_cli_target_project",
+    default=_UNSET,
+)
 
 
 class BridgeError(ToolError, RuntimeError):
@@ -37,14 +63,82 @@ class BridgeResponse:
     result: Any
     error: str | None
     console: str
+    bridge_version: int | None = None
 
     def raise_for_error(self) -> "BridgeResponse":
         if not self.ok:
-            msg = self.error or "unknown bridge error"
+            err_text = self.error or "unknown bridge error"
+            if "unknown kind: eval_project" in err_text:
+                raise BridgeError(
+                    "The running in-REAPER Lua bridge is outdated and does not "
+                    "support --project targeting. Run `reaper-cli install-bridge "
+                    "--autostart` and restart REAPER."
+                )
+            msg = err_text
             if self.console:
                 msg = f"{msg}\n--- console ---\n{self.console}"
             raise BridgeError(msg)
         return self
+
+
+@contextlib.contextmanager
+def use_project(project: str) -> Iterator[None]:
+    """Bind an explicit target project selector for nested `eval_lua` calls."""
+    token = _project_ctx.set(project)
+    try:
+        yield
+    finally:
+        _project_ctx.reset(token)
+
+
+@contextlib.contextmanager
+def ignore_project_target() -> Iterator[None]:
+    """Temporarily bypass target-project routing (used by `list_projects` and
+    `open_project` so they still work even when `REAPER_CLI_PROJECT` or
+    `--project` points at a closed or not-yet-opened project)."""
+    token = _project_ctx.set(_IGNORE_PROJECT)
+    try:
+        yield
+    finally:
+        _project_ctx.reset(token)
+
+
+def _normalize_project_selector(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise BridgeError(
+            "target project selector must be a non-empty string "
+            "(full .rpp path or 'proj:...' id from list_projects)"
+        )
+    sel = raw.strip()
+    lower = sel.lower()
+    if not lower.startswith(("proj:", "userdata:")) and not os.path.isabs(sel):
+        candidate = Path(sel).expanduser()
+        if candidate.is_file():
+            sel = str(candidate.resolve())
+    return sel
+
+
+def resolve_target_project(explicit: Any = _UNSET) -> str | None:
+    """Resolve the active target project selector.
+
+    Priority: explicit argument > `use_project` / `ignore_project_target`
+    context > `REAPER_CLI_PROJECT` environment variable > None (active tab).
+    """
+    if explicit is not _UNSET:
+        if explicit is None:
+            return None
+        return _normalize_project_selector(explicit)
+
+    ctx_val = _project_ctx.get()
+    if ctx_val is _IGNORE_PROJECT:
+        return None
+    if ctx_val is not _UNSET:
+        return _normalize_project_selector(ctx_val)
+
+    env_val = os.environ.get(PROJECT_ENV_VAR)
+    if env_val is not None:
+        return _normalize_project_selector(env_val)
+    return None
 
 
 def _config_base() -> Path:
@@ -130,6 +224,20 @@ def bridge_dir() -> Path:
     return resolve_bridge_dir()[0]
 
 
+def read_bridge_state(directory: Path | None = None) -> dict[str, Any] | None:
+    """Read `bridge_state.json` if present and valid; return None otherwise."""
+    target_dir = directory if directory is not None else bridge_dir()
+    st_path = target_dir / BRIDGE_STATE_FILENAME
+    if not st_path.exists():
+        return None
+    try:
+        raw = st_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def _atomic_write(path: Path, data: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(data, encoding="utf-8")
@@ -137,10 +245,19 @@ def _atomic_write(path: Path, data: str) -> None:
     os.replace(tmp, path)
 
 
+def _cleanup_file(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def call_sync(
     kind: str,
     *,
     timeout: float = DEFAULT_TIMEOUT,
+    wait_if_busy: bool = True,
+    max_busy_wait: float = MAX_BUSY_WAIT_SEC,
     **fields: Any,
 ) -> BridgeResponse:
     """Send one request to the bridge and block until the response arrives."""
@@ -154,7 +271,15 @@ def call_sync(
 
     _atomic_write(req_path, json.dumps(payload, ensure_ascii=False))
 
-    deadline = time.monotonic() + timeout
+    start_mono = time.monotonic()
+    own_deadline = start_mono + timeout
+    hard_busy_deadline = start_mono + max(timeout, max_busy_wait)
+    grace_deadline = start_mono + min(timeout, FAST_FAIL_GRACE_SEC)
+
+    last_state: dict[str, Any] | None = None
+    initial_seq: int | None = None
+    saw_live_activity = False
+
     while True:
         if res_path.exists():
             try:
@@ -164,28 +289,93 @@ def call_sync(
                 # Half-written; back off one tick and retry.
                 time.sleep(POLL_INTERVAL)
                 continue
-            try:
-                res_path.unlink()
-            except OSError:
-                pass
+            _cleanup_file(res_path)
+            bver = data.get("bridge_version")
             return BridgeResponse(
                 ok=bool(data.get("ok")),
                 result=data.get("result"),
                 error=data.get("error"),
                 console=data.get("console") or "",
+                bridge_version=bver if isinstance(bver, int) else None,
             )
 
-        if time.monotonic() > deadline:
-            # Stale request: try to clean up so it doesn't pile up.
-            try:
-                req_path.unlink()
-            except OSError:
-                pass
+        cur_state = read_bridge_state(d)
+        if cur_state is not None:
+            last_state = cur_state
+            seq = cur_state.get("seq")
+            if isinstance(seq, int):
+                if initial_seq is None:
+                    initial_seq = seq
+                elif seq != initial_seq:
+                    saw_live_activity = True
+
+        now_mono = time.monotonic()
+        now_wall = time.time()
+
+        # 1. Fast-fail if bridge_state.json proves the bridge is stopped or has
+        #    a stale idle heartbeat (REAPER closed, crashed, or paused on a modal
+        #    dialog while idle) and showed zero state transitions during grace.
+        if last_state is not None and not saw_live_activity and now_mono >= grace_deadline:
+            st_name = last_state.get("state")
+            if st_name == "stopped":
+                _cleanup_file(req_path)
+                raise BridgeError(
+                    f"REAPER bridge is stopped (REAPER was closed). "
+                    f"Launch REAPER and retry. (bridge dir: {d})"
+                )
+            if st_name == "idle":
+                hb = last_state.get("heartbeat")
+                if isinstance(hb, (int, float)) and (now_wall - hb) > STALE_HEARTBEAT_SEC:
+                    age = now_wall - hb
+                    _cleanup_file(req_path)
+                    raise BridgeError(
+                        f"REAPER bridge heartbeat is stale ({age:.0f}s old). "
+                        f"REAPER may be closed, crashed, or paused on a modal dialog. "
+                        f"(bridge dir: {d})"
+                    )
+
+        # 2. If REAPER's main thread is synchronously busy executing *another*
+        #    request (e.g. `42230` rendering), keep our own execution budget
+        #    alive while queued, up to `max_busy_wait`.
+        busy_on_other = False
+        busy_age = 0.0
+        busy_label = "another request"
+        if last_state is not None and last_state.get("state") == "busy":
+            busy_req_id = last_state.get("req_id")
+            busy_since = last_state.get("busy_since") or last_state.get("heartbeat")
+            if last_state.get("label"):
+                busy_label = str(last_state["label"])
+            if isinstance(busy_since, (int, float)):
+                busy_age = max(0.0, now_wall - busy_since)
+            if (
+                wait_if_busy
+                and busy_req_id
+                and busy_req_id != req_id
+                and busy_age <= max_busy_wait
+                and now_mono <= hard_busy_deadline
+            ):
+                busy_on_other = True
+                own_deadline = max(own_deadline, now_mono + timeout)
+
+        if now_mono > own_deadline and not busy_on_other:
+            _cleanup_file(req_path)
+            if last_state is not None and last_state.get("state") == "busy":
+                if last_state.get("req_id") == req_id:
+                    raise BridgeError(
+                        f"timeout after {timeout:.1f}s while REAPER was executing "
+                        f"{busy_label!r}. Check REAPER for modal dialogs or pass a "
+                        f"larger --timeout. (bridge dir: {d})"
+                    )
+                raise BridgeError(
+                    f"timeout waiting for bridge response while REAPER was busy "
+                    f"executing {busy_label!r} ({busy_age:.0f}s). (bridge dir: {d})"
+                )
             raise BridgeError(
                 f"timeout after {timeout:.1f}s waiting for bridge response. "
                 f"Is the Lua bridge running inside REAPER? "
                 f"(bridge dir: {d})"
             )
+
         time.sleep(POLL_INTERVAL)
 
 
@@ -193,10 +383,19 @@ async def call(
     kind: str,
     *,
     timeout: float = DEFAULT_TIMEOUT,
+    wait_if_busy: bool = True,
+    max_busy_wait: float = MAX_BUSY_WAIT_SEC,
     **fields: Any,
 ) -> BridgeResponse:
     """Async wrapper that runs call_sync in a worker thread."""
-    return await asyncio.to_thread(call_sync, kind, timeout=timeout, **fields)
+    return await asyncio.to_thread(
+        call_sync,
+        kind,
+        timeout=timeout,
+        wait_if_busy=wait_if_busy,
+        max_busy_wait=max_busy_wait,
+        **fields,
+    )
 
 
 async def eval_lua(
@@ -206,23 +405,37 @@ async def eval_lua(
     label: str | None = None,
     undo: bool = True,
     timeout: float = DEFAULT_TIMEOUT,
+    project: Any = _UNSET,
 ) -> Any:
     """Run a chunk of Lua inside REAPER. Returns the eval result (already decoded).
 
     `args` (any JSON-encodable value) is exposed in the Lua chunk as the
     local-ish variable `args` — use this to pass user inputs instead of string
     interpolation.
+
+    When a target project is specified (via `project=...`, `use_project(...)`,
+    or `REAPER_CLI_PROJECT`), uses protocol kind `eval_project` so the bridge
+    switches to that project tab before opening the undo block, restores the
+    prior tab afterwards, and errors out if the target tab is not open.
     """
+    target_project = resolve_target_project(project)
     payload: dict[str, Any] = {"code": code, "label": label, "undo": undo}
     if args is not None:
         payload["args"] = args
-    res = await call("eval", timeout=timeout, **payload)
+
+    if target_project is not None:
+        payload["project"] = target_project
+        kind = "eval_project"
+    else:
+        kind = "eval"
+
+    res = await call(kind, timeout=timeout, **payload)
     res.raise_for_error()
     return res.result
 
 
-async def ping(timeout: float = 5.0) -> dict[str, Any]:
+async def ping(timeout: float = 5.0, *, wait_if_busy: bool = True) -> dict[str, Any]:
     """Sanity-check the bridge."""
-    res = await call("ping", timeout=timeout)
+    res = await call("ping", timeout=timeout, wait_if_busy=wait_if_busy)
     res.raise_for_error()
     return res.result

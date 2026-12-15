@@ -118,9 +118,9 @@ uv tool install https://github.com/Echo722/reaper-cli/archive/refs/heads/main.zi
 | 模块 | 工具 |
 |------|------|
 | 诊断 | `ping`, `bridge_status`, `reaper_eval` |
-| 工程 | `get_project_info`, `list_tracks`, `list_regions`, `list_markers`, `list_items`, `new_project`, `save_project_as` |
+| 工程 | `list_projects`, `open_project`, `get_project_info`, `list_tracks`, `list_regions`, `list_markers`, `list_items`, `new_project`, `save_project_as` |
 | 轨道 | `add_track`, `delete_track`, `rename_track`, `set_track_volume_db`, `set_track_pan`, `set_track_mute`, `set_track_solo`, `set_track_record_arm`, `set_track_color`, `set_track_folder_depth`, `select_tracks` |
-| 录音/编辑 | `play`, `stop`, `record`, `set_cursor`, `set_time_selection`, `clear_time_selection`, `split_items_at_time`, `move_selected_items`, `set_selected_item_fades`, `glue_selected_items`, `set_record_input`, `select_items_on_track` |
+| 录音/编辑 | `play`, `stop`, `record`, `set_cursor`, `set_time_selection`, `clear_time_selection`, `insert_audio_items`, `split_items_at_time`, `move_selected_items`, `set_selected_item_fades`, `glue_selected_items`, `set_record_input`, `select_items_on_track` |
 | MIDI | `insert_midi_item`, `insert_midi_notes`, `create_chord_progression`, `quantize_midi_item` |
 | 混音 | `add_fx`, `remove_fx`, `list_fx`, `set_fx_param`, `set_fx_enabled`, `set_master_volume_db` |
 | 渲染 | `render_with_current_settings`, `render`, `get_render_settings` |
@@ -133,9 +133,12 @@ uv tool install https://github.com/Echo722/reaper-cli/archive/refs/heads/main.zi
 
 **`reaper-cli eval` 可以在本机 REAPER 的 Lua 环境中执行任意代码**（包含 `os`、`io` 等标准库）。这是为了让本机可信 Agent 拥有完整 ReaScript 能力而保留的逃生口。请勿将桥接数据目录暴露在不可信进程或公共网络共享目录中。
 
-## 并发
+## 并发与多工程工作流
 
-每次 CLI 调用使用独立的 `<uuid>.req.json` / `<uuid>.res.json` 文件通信，磁盘层面不会冲突；但多个 Agent 同时修改同一个 REAPER 工程会导致 Undo 历史交错或选区互踩，建议同一时刻只让一个 Agent 编辑工程。
+- **单 REAPER 实例内多 Agent 分别操控不同工程 Tab**：先调用 `reaper-cli call list_projects`（或 `open_project`）获取目标 Tab 的完整 `.rpp` 路径或 `project_id`（`proj:...`），随后在每条 `call` 与 `eval` 命令上显式带上 `--project "<路径或ID>"`（人手敲终端也可设环境变量 `REAPER_CLI_PROJECT`）。Lua 桥会在开启 Undo 块前自动切到目标 Tab、执行完关闭 Undo 块并切回原前台 Tab；若目标工程未打开会立即报错拦截，绝不会退回并误改当前激活 Tab。
+- **渲染阻塞与智能排队**：`42230` 渲染期间 REAPER 主线程同步阻塞，桥在分发前会将 `bridge_state.json` 标记为 `busy`，其他 Agent 的并发请求会自动排队等待而不会在 30 秒时误超时；而当 REAPER 未启动或在空闲时被模态弹窗卡死时，客户端会在数秒内快速报错。
+- **真正并行的后台长渲染（独立便携版 REAPER）**：如果需要一边长时间离线渲染、一边零打断编辑另一个工程，可额外准备一套独立便携版 REAPER（`reaper-cli install-bridge --reaper-dir "D:\REAPER_Render" --autostart`），让负责渲染的终端设置 `REAPER_CLI_BRIDGE_DIR="D:\REAPER_Render\Scripts\reaper_cli_bridge_data"` 即可物理隔离并行（若主实例占用独占 ASIO 驱动，后台便携版可设为 WASAPI Shared 或 Dummy Audio）。同一桥目录内置单实例锁，会自动阻止同配置双开的第二个 REAPER 争抢请求。
+- **同一工程 Tab**：请勿让两个 Agent 同时修改**同一个**工程 Tab，否则 Undo 历史与轨道/Item 选区仍会互相穿插。
 
 ## 自定义桥目录
 

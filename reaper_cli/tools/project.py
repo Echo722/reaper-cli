@@ -1,35 +1,241 @@
-"""Project-level read tools and project file management."""
+"""Project-level read tools, multi-tab discovery, and project file management."""
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
-from reaper_cli.bridge_client import eval_lua
+from reaper_cli.bridge_client import eval_lua, ignore_project_target
 from reaper_cli.registry import ToolRegistry
-from reaper_cli.tools._helpers import ANNOT_DESTRUCTIVE, ANNOT_READ_ONLY
+from reaper_cli.tools._helpers import ANNOT_DESTRUCTIVE, ANNOT_READ_ONLY, ToolValueError
+
+
+_PROJECT_HELPERS_LUA = r"""
+    local function _project_id(p)
+        if not p then return "" end
+        if reaper_cli and type(reaper_cli.project_id) == "function" then
+            return reaper_cli.project_id(p)
+        end
+        local s = tostring(p)
+        local hex = s:match("0x([%da-fA-F]+)") or s:match("([%da-fA-F]+)$")
+        if hex then
+            return "proj:" .. hex:upper()
+        end
+        return "proj:" .. s
+    end
+
+    local function _norm_path(p)
+        if type(p) ~= "string" or p == "" then return "" end
+        local sep = package.config:sub(1, 1)
+        local s = p:gsub("\\", "/")
+        local unc = (s:sub(1, 2) == "//")
+        s = s:gsub("/+", "/")
+        if unc then s = "/" .. s end
+        if #s > 1 and s:sub(-1) == "/" then
+            s = s:sub(1, -2)
+        end
+        if sep == "\\" then
+            s = s:lower()
+        end
+        return s
+    end
+
+    local function _basename(p)
+        if type(p) ~= "string" or p == "" then return "" end
+        return p:match("([^/\\]+)$") or p
+    end
+"""
 
 
 def register(registry: ToolRegistry) -> None:
 
     @registry.tool(
         description=(
-            "Get an overview of the current REAPER project: file path, sample "
-            "rate, length in seconds, play state, track count, region count, "
-            "marker count, time selection. Call this first to orient yourself."
+            "List all currently open REAPER project tabs: {tab_index, project_id, "
+            "project_path, name, is_active, is_dirty, num_tracks, length_sec}. "
+            "In multi-project / multi-agent workflows, call this first and pass "
+            "the target's `project_path` (for saved .rpp projects) or `project_id` "
+            "('proj:...', stable for the tab's lifetime including unsaved tabs) "
+            "via `--project` on every subsequent CLI command."
+        ),
+        annotations=ANNOT_READ_ONLY,
+    )
+    async def list_projects() -> list[dict[str, Any]]:
+        code = (
+            _PROJECT_HELPERS_LUA
+            + r"""
+            local out = {}
+            local active_proj = reaper.EnumProjects(-1, "")
+            local i = 0
+            while true do
+                local p, fn = reaper.EnumProjects(i, "")
+                if not p then break end
+                fn = fn or ""
+                local dirty = false
+                if type(reaper.IsProjectDirty) == "function" then
+                    dirty = (reaper.IsProjectDirty(p) ~= 0)
+                end
+                out[#out + 1] = {
+                    tab_index = i,
+                    project_id = _project_id(p),
+                    project_path = fn,
+                    name = _basename(fn),
+                    is_active = (p == active_proj),
+                    is_dirty = dirty,
+                    num_tracks = reaper.CountTracks(p),
+                    length_sec = reaper.GetProjectLength(p),
+                }
+                i = i + 1
+            end
+            return out
+        """
+        )
+        with ignore_project_target():
+            return await eval_lua(code, label="list_projects", undo=False)
+
+    @registry.tool(
+        description=(
+            "Open a `.rpp` project file (or reuse its existing tab if already open) "
+            "and return {project_id, project_path, tab_index, already_open, is_active}. "
+            "Opens in a new project tab by default (`in_new_tab=true`) without "
+            "closing existing tabs. Set `activate=false` to keep the previously "
+            "active foreground tab focused after opening."
+        ),
+        annotations=ANNOT_DESTRUCTIVE,
+    )
+    async def open_project(
+        path: str,
+        in_new_tab: bool = True,
+        activate: bool = True,
+    ) -> dict[str, Any]:
+        if not isinstance(path, str) or not path.strip():
+            raise ToolValueError("path must be a non-empty .rpp file path")
+        cleaned = path.strip()
+        if not os.path.isabs(cleaned):
+            candidate = Path(cleaned).expanduser()
+            if candidate.exists():
+                cleaned = str(candidate.resolve())
+
+        code = (
+            _PROJECT_HELPERS_LUA
+            + r"""
+            local req_path   = args[1]
+            local in_new_tab = args[2]
+            local activate   = args[3]
+
+            local target_norm = _norm_path(req_path)
+            local prev_active = reaper.EnumProjects(-1, "")
+
+            -- 1. If already open in a tab, reuse that tab instead of duplicating it.
+            local i = 0
+            while true do
+                local p, fn = reaper.EnumProjects(i, "")
+                if not p then break end
+                fn = fn or ""
+                if fn ~= "" and _norm_path(fn) == target_norm then
+                    if activate and p ~= prev_active and type(reaper.SelectProjectInstance) == "function" then
+                        reaper.SelectProjectInstance(p)
+                    end
+                    local cur_active = reaper.EnumProjects(-1, "")
+                    return {
+                        project_id = _project_id(p),
+                        project_path = fn,
+                        tab_index = i,
+                        already_open = true,
+                        is_active = (p == cur_active),
+                    }
+                end
+                i = i + 1
+            end
+
+            -- 2. Verify file exists BEFORE calling Main_openProject so REAPER
+            --    never pops up a blocking modal error dialog on missing files.
+            if type(reaper.file_exists) == "function" and not reaper.file_exists(req_path) then
+                error("project file does not exist: " .. req_path)
+            end
+
+            if in_new_tab then
+                -- 40859 = New project tab
+                reaper.Main_OnCommand(40859, 0)
+            end
+            reaper.Main_openProject("noprompt:" .. req_path)
+
+            local opened_proj, opened_fn = reaper.EnumProjects(-1, "")
+            opened_fn = opened_fn or req_path
+
+            if (not activate) and prev_active and prev_active ~= opened_proj
+               and type(reaper.SelectProjectInstance) == "function" then
+                -- Confirm prev_active is still open before restoring focus.
+                local j = 0
+                while true do
+                    local p = reaper.EnumProjects(j, "")
+                    if not p then break end
+                    if p == prev_active then
+                        reaper.SelectProjectInstance(prev_active)
+                        break
+                    end
+                    j = j + 1
+                end
+            end
+
+            local final_active = reaper.EnumProjects(-1, "")
+            local tab_idx = 0
+            local k = 0
+            while true do
+                local p = reaper.EnumProjects(k, "")
+                if not p then break end
+                if p == opened_proj then
+                    tab_idx = k
+                    break
+                end
+                k = k + 1
+            end
+
+            return {
+                project_id = _project_id(opened_proj),
+                project_path = opened_fn,
+                tab_index = tab_idx,
+                already_open = false,
+                is_active = (opened_proj == final_active),
+            }
+        """
+        )
+        with ignore_project_target():
+            return await eval_lua(
+                code,
+                args=[cleaned, in_new_tab, activate],
+                label="open_project",
+                undo=False,
+            )
+
+    @registry.tool(
+        description=(
+            "Get an overview of the target REAPER project: project_id, file path, "
+            "dirty state, sample rate, length in seconds, play state, track count, "
+            "region count, marker count, time selection. Call this first to orient yourself."
         ),
         annotations=ANNOT_READ_ONLY,
     )
     async def get_project_info() -> dict[str, Any]:
-        code = r"""
-            local proj = 0  -- current project
-            local _, path = reaper.EnumProjects(-1, "")
+        code = (
+            _PROJECT_HELPERS_LUA
+            + r"""
+            local proj = 0  -- current (or bridge-routed target) project
+            local cur_ptr, path = reaper.EnumProjects(-1, "")
+            local dirty = false
+            if type(reaper.IsProjectDirty) == "function" then
+                dirty = (reaper.IsProjectDirty(proj) ~= 0)
+            end
             local sr = reaper.GetSetProjectInfo(proj, "PROJECT_SRATE", 0, false)
             local length = reaper.GetProjectLength(proj)
             local play_state = reaper.GetPlayState()  -- bitfield
             local ts_start, ts_end = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
             local _, num_markers, num_regions = reaper.CountProjectMarkers(proj)
             return {
+                project_id = _project_id(cur_ptr),
                 project_path = path,
+                is_dirty = dirty,
                 sample_rate = sr,
                 length_sec = length,
                 num_tracks = reaper.CountTracks(proj),
@@ -43,6 +249,7 @@ def register(registry: ToolRegistry) -> None:
                 cursor_pos = reaper.GetCursorPosition(),
             }
         """
+        )
         return await eval_lua(code, label="get_project_info", undo=False)
 
     @registry.tool(
@@ -235,31 +442,60 @@ def register(registry: ToolRegistry) -> None:
         )
 
     @registry.tool(
-        description="Save the current project to a specific path (.rpp). Creates parent dirs if needed.",
+        description="Save the target project to a specific path (.rpp). Creates parent dirs if needed.",
         annotations=ANNOT_DESTRUCTIVE,
     )
     async def save_project_as(path: str) -> dict[str, Any]:
-        code = r"""
+        code = (
+            _PROJECT_HELPERS_LUA
+            + r"""
             local p = args[1]
             -- Make sure directory exists
             local dir = p:match("^(.*)[/\\][^/\\]+$")
             if dir then reaper.RecursiveCreateDirectory(dir, 0) end
             reaper.Main_SaveProjectEx(0, p, 0)
-            return { saved_to = p }
+            local cur_ptr, actual_path = reaper.EnumProjects(-1, "")
+            return {
+                saved_to = p,
+                project_id = _project_id(cur_ptr),
+                project_path = (actual_path and actual_path ~= "") and actual_path or p,
+            }
         """
+        )
         return await eval_lua(code, args=[path], label="save_project_as")
 
     @registry.tool(
         description=(
             "Create a brand-new empty project in a new tab and switch to it. "
-            "Does NOT save the previous project."
+            "Returns {ok, num_tracks, project_id, tab_index}. Does NOT save the previous project."
         ),
         annotations=ANNOT_DESTRUCTIVE,
     )
     async def new_project() -> dict[str, Any]:
-        code = r"""
+        code = (
+            _PROJECT_HELPERS_LUA
+            + r"""
             -- 40859 = New project tab
             reaper.Main_OnCommand(40859, 0)
-            return { ok = true, num_tracks = reaper.CountTracks(0) }
+            local new_proj = reaper.EnumProjects(-1, "")
+            local tab_idx = 0
+            local i = 0
+            while true do
+                local p = reaper.EnumProjects(i, "")
+                if not p then break end
+                if p == new_proj then
+                    tab_idx = i
+                    break
+                end
+                i = i + 1
+            end
+            return {
+                ok = true,
+                num_tracks = reaper.CountTracks(0),
+                project_id = _project_id(new_proj),
+                tab_index = tab_idx,
+            }
         """
-        return await eval_lua(code, label="new_project")
+        )
+        with ignore_project_target():
+            return await eval_lua(code, label="new_project", undo=False)

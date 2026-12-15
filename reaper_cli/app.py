@@ -14,6 +14,7 @@ from reaper_cli.bridge_client import (
     BridgeError,
     eval_lua,
     ping as bridge_ping,
+    read_bridge_state,
     resolve_bridge_dir,
 )
 from reaper_cli.registry import ToolRegistry
@@ -64,24 +65,26 @@ async def reaper_eval(
 
 @registry.tool(
     description=(
-        "Print the bridge directory the Python side is using. Useful when "
-        "diagnosing setup issues (it must match the Lua side)."
+        "Print the bridge directory and state the Python side is using. Useful "
+        "when diagnosing setup issues (it must match the Lua side)."
     ),
     annotations=ANNOT_READ_ONLY,
 )
 async def bridge_status() -> dict[str, Any]:
     d, source = resolve_bridge_dir()
+    state = read_bridge_state(d)
     try:
-        info = await bridge_ping(timeout=2.0)
+        info = await bridge_ping(timeout=2.0, wait_if_busy=False)
         running = True
     except BridgeError as e:
         info = {"error": str(e)}
-        running = False
+        running = bool(state and state.get("state") == "busy")
     return {
         "bridge_dir": str(d),
         "bridge_dir_source": source,
         "bridge_dir_exists": d.exists(),
         "bridge_running": running,
+        "bridge_state": state,
         "ping": info,
     }
 

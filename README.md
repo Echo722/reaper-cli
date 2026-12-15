@@ -120,9 +120,9 @@ To update, run the same command with `--reinstall` added.
 | Domain | Tools |
 |--------|-------|
 | Diagnostics | `ping`, `bridge_status`, `reaper_eval` |
-| Project | `get_project_info`, `list_tracks`, `list_regions`, `list_markers`, `list_items`, `new_project`, `save_project_as` |
+| Project | `list_projects`, `open_project`, `get_project_info`, `list_tracks`, `list_regions`, `list_markers`, `list_items`, `new_project`, `save_project_as` |
 | Tracks | `add_track`, `delete_track`, `rename_track`, `set_track_volume_db`, `set_track_pan`, `set_track_mute`, `set_track_solo`, `set_track_record_arm`, `set_track_color`, `set_track_folder_depth`, `select_tracks` |
-| Record / edit | `play`, `stop`, `record`, `set_cursor`, `set_time_selection`, `clear_time_selection`, `split_items_at_time`, `move_selected_items`, `set_selected_item_fades`, `glue_selected_items`, `set_record_input`, `select_items_on_track` |
+| Record / edit | `play`, `stop`, `record`, `set_cursor`, `set_time_selection`, `clear_time_selection`, `insert_audio_items`, `split_items_at_time`, `move_selected_items`, `set_selected_item_fades`, `glue_selected_items`, `set_record_input`, `select_items_on_track` |
 | MIDI | `insert_midi_item`, `insert_midi_notes`, `create_chord_progression`, `quantize_midi_item` |
 | Mixing | `add_fx`, `remove_fx`, `list_fx`, `set_fx_param`, `set_fx_enabled`, `set_master_volume_db` |
 | Render | `render_with_current_settings`, `render`, `get_render_settings` |
@@ -135,9 +135,12 @@ To update, run the same command with `--reinstall` added.
 
 **`reaper-cli eval` executes arbitrary Lua inside REAPER on your machine.** REAPER's Lua runtime has full access to `os`, `io`, etc. This is intentional — it is the escape hatch that makes the tool set complete for local workflows you operate yourself. Do not expose this bridge directory to untrusted processes or network shares.
 
-## Concurrency
+## Concurrency & multi-project workflows
 
-Each CLI invocation writes a uniquely named `<uuid>.req.json` and waits for `<uuid>.res.json`, so requests never collide on disk. However, two agents editing the same REAPER project simultaneously will interleave undo entries and stomp on each other's item/track selections — let one agent edit at a time.
+- **Multiple agents across separate project tabs (single REAPER instance)**: call `reaper-cli call list_projects` (or `open_project`) once to obtain the target tab's full `.rpp` path or `project_id` (`proj:...`), then pass `--project "<path_or_id>"` on every `call` and `eval` (interactive shells can also set `REAPER_CLI_PROJECT`). The bridge switches to that tab before opening the undo block, runs the command, closes the undo block, and restores the prior foreground tab; if the target tab isn't open, it errors out immediately instead of mutating the active tab.
+- **Long renders & queue behavior**: synchronous render actions (`42230`) block REAPER's main thread. The bridge marks `bridge_state.json` as `busy` before dispatching, so concurrent requests from other agents automatically wait in queue rather than timing out at 30 seconds, while closed or modal-frozen idle bridges fast-fail within a few seconds.
+- **True parallel rendering (separate portable REAPER)**: if you need to edit one project while another renders uninterrupted, install the bridge into a second portable REAPER (`reaper-cli install-bridge --reaper-dir "D:\REAPER_Render" --autostart`) and point the rendering agent at it via `REAPER_CLI_BRIDGE_DIR="D:\REAPER_Render\Scripts\reaper_cli_bridge_data"`. (If your primary audio interface uses an exclusive ASIO driver, set the background REAPER instance to WASAPI Shared or Dummy Audio.) A single-instance lock prevents two REAPER processes from accidentally consuming requests from the same bridge directory.
+- **Same project tab**: do not point two agents at the *same* project tab simultaneously — their undo entries and item/track selections will still interleave.
 
 ## Custom bridge directory
 

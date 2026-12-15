@@ -16,11 +16,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from reaper_cli import bridge_client
 from reaper_cli.bridge_client import (
+    BRIDGE_STATE_FILENAME,
     BridgeError,
     call_sync,
     default_resource_dir,
+    eval_lua,
+    ignore_project_target,
     locator_path,
     resolve_bridge_dir,
+    use_project,
     write_locator,
 )
 
@@ -175,3 +179,135 @@ def test_corrupt_locator_is_ignored(isolated_config):
     p.write_text("not json at all", encoding="utf-8")
     path, source = resolve_bridge_dir()
     assert source == "platform default"
+
+
+# ---------------------------------------------------------------------------
+# bridge_state.json: fast-fail, busy-queue extension, and --project protocol
+# ---------------------------------------------------------------------------
+
+def test_fast_fail_on_stopped_bridge_state(bridge_dir):
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    (bridge_dir / BRIDGE_STATE_FILENAME).write_text(
+        json.dumps({
+            "bridge_version": 2,
+            "instance_id": "deadbeef",
+            "state": "stopped",
+            "heartbeat": int(time.time()),
+            "seq": 10,
+        }),
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    with pytest.raises(BridgeError, match="stopped"):
+        call_sync("ping", timeout=15.0)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0
+    assert list(bridge_dir.glob("*.req.json")) == []
+
+
+def test_fast_fail_on_stale_idle_heartbeat(bridge_dir):
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    (bridge_dir / BRIDGE_STATE_FILENAME).write_text(
+        json.dumps({
+            "bridge_version": 2,
+            "instance_id": "deadbeef",
+            "state": "idle",
+            "heartbeat": int(time.time()) - 30,
+            "seq": 5,
+        }),
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    with pytest.raises(BridgeError, match="stale"):
+        call_sync("ping", timeout=15.0)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0
+    assert list(bridge_dir.glob("*.req.json")) == []
+
+
+def test_busy_on_other_request_extends_queue_wait(bridge_dir):
+    """When REAPER's main thread is blocked on another request (e.g. 42230
+    render), heartbeats stop ticking, yet bridge_state.json shows state='busy'
+    with another req_id. A queued client with a short timeout must wait until
+    the blocking job finishes rather than timing out prematurely."""
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    state_file = bridge_dir / BRIDGE_STATE_FILENAME
+    now_wall = int(time.time())
+    state_file.write_text(
+        json.dumps({
+            "bridge_version": 2,
+            "instance_id": "inst1",
+            "state": "busy",
+            "heartbeat": now_wall,
+            "busy_since": now_wall,
+            "req_id": "other_agent_render_req",
+            "label": "render -> D:/bounces",
+            "seq": 1,
+        }),
+        encoding="utf-8",
+    )
+
+    def delayed_bridge_worker():
+        # Simulate main-thread render blocking defer() for 0.75s without heartbeats
+        time.sleep(0.75)
+        for req_path in bridge_dir.glob("*.req.json"):
+            req = json.loads(req_path.read_text(encoding="utf-8"))
+            res_path = bridge_dir / f"{req['id']}.res.json"
+            res_path.write_text(
+                json.dumps({"id": req["id"], "ok": True, "result": {"queued_ok": True}}),
+                encoding="utf-8",
+            )
+            req_path.unlink(missing_ok=True)
+        state_file.write_text(
+            json.dumps({
+                "bridge_version": 2,
+                "instance_id": "inst1",
+                "state": "idle",
+                "heartbeat": int(time.time()),
+                "seq": 2,
+            }),
+            encoding="utf-8",
+        )
+
+    t = threading.Thread(target=delayed_bridge_worker, daemon=True)
+    t.start()
+    # Own timeout is only 0.25s, shorter than the 0.75s render block!
+    res = call_sync("ping", timeout=0.25)
+    t.join(timeout=2)
+    assert res.ok
+    assert res.result == {"queued_ok": True}
+
+
+def test_eval_lua_project_targeting_and_outdated_bridge_guard(bridge_dir, monkeypatch):
+    import asyncio
+
+    seen: list[dict] = []
+
+    def respond(req):
+        seen.append(req)
+        if req.get("project") == "proj:OUTDATED":
+            return {"ok": False, "error": "unknown kind: eval_project"}
+        return {"ok": True, "result": {"kind": req["kind"], "project": req.get("project")}}
+
+    with FakeBridge(bridge_dir, respond):
+        # 1. Context manager routes via eval_project
+        with use_project("D:/Work/SFX.rpp"):
+            out = asyncio.run(eval_lua("return 1"))
+            assert out == {"kind": "eval_project", "project": "D:/Work/SFX.rpp"}
+
+            # 2. ignore_project_target() bypasses active context & env var
+            monkeypatch.setenv("REAPER_CLI_PROJECT", "D:/Work/Env.rpp")
+            with ignore_project_target():
+                out_global = asyncio.run(eval_lua("return 2"))
+                assert out_global == {"kind": "eval", "project": None}
+            monkeypatch.delenv("REAPER_CLI_PROJECT", raising=False)
+
+        # 3. Empty selector is rejected before hitting the bridge
+        with pytest.raises(BridgeError, match="non-empty"):
+            with use_project("   "):
+                asyncio.run(eval_lua("return 1"))
+
+        # 4. Outdated bridge rejecting eval_project yields actionable upgrade hint
+        with pytest.raises(BridgeError, match="install-bridge"):
+            asyncio.run(eval_lua("return 1", project="proj:OUTDATED"))
+

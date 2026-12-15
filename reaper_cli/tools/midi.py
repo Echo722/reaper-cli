@@ -6,15 +6,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server import MCPServer
+from reaper_cli.bridge_client import eval_lua
+from reaper_cli.registry import ToolRegistry
+from reaper_cli.tools._helpers import ANNOT_MUTATE_ADDITIVE, ANNOT_MUTATE_IDEMPOTENT, ToolValueError
 
-from server.bridge_client import eval_lua
-from server.tools._helpers import ANNOT_MUTATE_ADDITIVE, ANNOT_MUTATE_IDEMPOTENT, ToolValueError
 
+def register(registry: ToolRegistry) -> None:
 
-def register(mcp: MCPServer) -> None:
-
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Insert an empty MIDI item on a track, spanning [start_sec, end_sec]. "
             "Returns the item index on the track."
@@ -41,7 +40,7 @@ def register(mcp: MCPServer) -> None:
             label="insert_midi_item",
         )
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Insert MIDI notes into an existing MIDI item. Each note: "
             "{pitch: 0..127, start_qn: float, length_qn: float, "
@@ -84,7 +83,7 @@ def register(mcp: MCPServer) -> None:
             label=f"insert_midi_notes ({len(notes)})",
         )
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Convenience: build a chord progression on a track from scratch. "
             "Creates a MIDI item and writes one chord per entry. "
@@ -146,7 +145,7 @@ def register(mcp: MCPServer) -> None:
             label="chord_progression",
         )
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Quantize note positions in the active MIDI take of the item at "
             "(track_index, item_index) to `grid_qn` quarter notes (> 0). "

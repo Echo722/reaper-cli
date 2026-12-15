@@ -1,8 +1,0 @@
-{
-  "_comment": "Project-scope config for Claude Code (save as .mcp.json in a project root). Install the command first (uv tool install git+https://github.com/Echo722/reaper-mcp-bridge). For global registration prefer: claude mcp add --scope user reaper -- reaper-mcp-bridge",
-  "mcpServers": {
-    "reaper": {
-      "command": "reaper-mcp-bridge"
-    }
-  }
-}

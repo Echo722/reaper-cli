@@ -3,7 +3,7 @@ File-based IPC client to the in-REAPER Lua bridge.
 
 Writes <id>.req.json into the bridge dir (atomically), polls for <id>.res.json,
 returns the decoded payload. Sync impl exposed as `call_sync`; an async wrapper
-`call` runs it in a thread for use from FastMCP tool handlers.
+`call` runs it in a thread for async tool handlers.
 """
 
 from __future__ import annotations
@@ -18,10 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mcp.server.mcpserver.exceptions import ToolError
+from reaper_cli.registry import ToolError
 
 
-BRIDGE_DATA_DIRNAME = "reaper_mcp_bridge_data"
+BRIDGE_DATA_DIRNAME = "reaper_cli_bridge_data"
+BRIDGE_ENV_VAR = "REAPER_CLI_BRIDGE_DIR"
 DEFAULT_TIMEOUT = 30.0  # seconds
 POLL_INTERVAL = 0.05    # 50 ms
 
@@ -46,27 +47,46 @@ class BridgeResponse:
         return self
 
 
-def _config_root() -> Path:
-    """Per-user config dir for this tool (locator file lives here)."""
+def _config_base() -> Path:
     if sys.platform == "win32":
         base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / "reaper-mcp-bridge"
+        return Path(base)
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "reaper-mcp-bridge"
+        return Path.home() / "Library" / "Application Support"
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "reaper-mcp-bridge"
+    return Path(base)
+
+
+def _config_root() -> Path:
+    """Per-user config dir for reaper-cli (locator file lives here)."""
+    return _config_base() / "reaper-cli"
+
+
+def _legacy_config_root() -> Path:
+    """Legacy config dir used before the rename to reaper-cli."""
+    return _config_base() / "reaper-mcp-bridge"
 
 
 def locator_path() -> Path:
-    """The locator file written by `reaper-mcp-bridge install-bridge`. It records
+    """The locator file written by `reaper-cli install-bridge`. It records
     which REAPER resource dir the bridge was installed into, so portable
-    installs work without setting REAPER_MCP_BRIDGE_DIR by hand."""
+    installs work without setting REAPER_CLI_BRIDGE_DIR by hand."""
     return _config_root() / "config.json"
 
 
 def read_locator() -> Path | None:
     try:
         data = json.loads(locator_path().read_text(encoding="utf-8"))
+        raw = data.get("bridge_dir")
+        return Path(raw) if raw else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def read_legacy_locator() -> Path | None:
+    """Fallback used by `install-bridge` to rediscover portable REAPER dirs."""
+    try:
+        data = json.loads((_legacy_config_root() / "config.json").read_text(encoding="utf-8"))
         raw = data.get("bridge_dir")
         return Path(raw) if raw else None
     except (OSError, json.JSONDecodeError):
@@ -97,9 +117,9 @@ def default_resource_dir() -> Path:
 def resolve_bridge_dir() -> tuple[Path, str]:
     """Resolve the bridge data dir and say where the answer came from
     (for `doctor` diagnostics). Order: env var > locator file > platform default."""
-    env = os.environ.get("REAPER_MCP_BRIDGE_DIR")
+    env = os.environ.get(BRIDGE_ENV_VAR)
     if env:
-        return Path(env), "env REAPER_MCP_BRIDGE_DIR"
+        return Path(env), f"env {BRIDGE_ENV_VAR}"
     loc = read_locator()
     if loc is not None:
         return loc, f"locator file {locator_path()}"
@@ -201,7 +221,7 @@ async def eval_lua(
     return res.result
 
 
-async def ping(timeout: float = 5.0) -> dict:
+async def ping(timeout: float = 5.0) -> dict[str, Any]:
     """Sanity-check the bridge."""
     res = await call("ping", timeout=timeout)
     res.raise_for_error()

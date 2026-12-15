@@ -1,154 +1,117 @@
-# reaper-mcp-bridge
+# Reaper CLI (`reaper-cli`)
 
 [English](README.md)
 
-让 AI agent——Claude(Desktop / Code)、Codex 或任何支持 MCP 的客户端——用自然语言操控 [REAPER](https://www.reaper.fm/):建工程、管轨道、录音编辑、MIDI 编曲、混音、响度质检、渲染、批量命名/导出。支持标准 MCP 服务模式与零常驻开销的 CLI + Skill 模式。
+让 AI Coding Agent（Claude Code、Codex、Antigravity、Cursor、Gemini CLI、OpenCode 等）或终端命令行直接操控 [REAPER](https://www.reaper.fm/)：建工程、管轨道、录音编辑、MIDI 编曲、混音、响度质检、渲染、批量命名与导出。**零第三方 Python 依赖，平时零上下文 Token 占用。**
 
 ```
-Claude / Codex / 任何 MCP 客户端 (或支持 Shell 的 CLI + SKILL.md 工作流)
-        │  MCP (stdio, JSON-RPC)  ──或──  reaper-mcp-bridge tools / call / eval
+AI Coding Agent (通过 SKILL.md 按需激活) 或终端用户
+        │  reaper-cli tools / call / eval / doctor
         ▼
-Python server / CLI (本包, mcp >= 2.2)
-        │  文件 IPC:写 <id>.req.json / 读 <id>.res.json
+Python CLI (本包 —— 100% Python 标准库，零外部依赖)
+        │  文件 IPC：写 <id>.req.json / 读 <id>.res.json
         ▼
-Lua 桥脚本(经 reaper.defer 常驻 REAPER 内)
+Lua 桥脚本 (经 reaper.defer 常驻 REAPER 内)
         │  ReaScript API
         ▼
 REAPER
 ```
 
-设计要点:
+设计要点：
 
-- **零额外组件**——不用 reapy、不开端口、不碰防火墙,Python 与 REAPER 之间靠目录里的 JSON 文件通信。
-- **双使用模式**:
-  - **MCP stdio 服务**(`reaper-mcp-bridge`):基于 `mcp >= 2.2`,附带 `ToolAnnotations`(`readOnlyHint`、`destructiveHint`、`idempotentHint`),客户端可自动放行只读查询并对破坏性操作把关;
-  - **CLI + Skill 模式**(`reaper-mcp-bridge tools` / `call` / `eval` + [skills/reaper-mcp-bridge/SKILL.md](skills/reaper-mcp-bridge/SKILL.md)):平时零常驻上下文 token 占用,只在需要操控 REAPER 时通过 CLI 调用。
-- **双层工具**:50+ 个有类型、好发现、可撤销的高层工具(工程/轨道/编辑/MIDI/混音/渲染/批量/音频 QC),加上 `reaper_eval`(CLI 中为 `eval`)万能逃生口。
-- **可撤销**——所有写操作包在单个 REAPER undo block 里,随时 Ctrl+Z,工具名出现在撤销历史中。
+- **零第三方依赖、零额外组件**——纯 Python 3.12+ 标准库实现，不用 reapy、不开网络端口、不碰防火墙、无常驻后台守护进程，Python 与 REAPER 之间直接通过本地目录中的 JSON 文件通信。
+- **零闲置上下文开销**——内置 Agent Skill（[skills/reaper-cli/SKILL.md](skills/reaper-cli/SKILL.md)），平时不往对话里塞 50+ 工具的 JSON Schema，只在操控 REAPER 时按需调用并附带 ReaScript 实战避坑指南。
+- **双层工具设计**：50+ 个带类型校验与 `[read-only]` / `[write]` / `[destructive]` 标记的高层工具（工程/轨道/编辑/MIDI/混音/渲染/批量/音频 QC），加上 `reaper-cli eval`（`reaper_eval`）任意 Lua 逃生口。
+- **单步可撤销**——所有写操作自动包在单个 REAPER undo block（`ReaperCLI: <label>`）中，随时 `Ctrl+Z`。
 
 ## 快速开始
 
-前置:
+前置条件：
 
 - REAPER
-- [uv](https://docs.astral.sh/uv/)(`winget install astral-sh.uv` / `brew install uv`)。uv 会自己准备合适的 Python 和依赖,不用另装 Python。
-- [Git](https://git-scm.com/downloads),uv 用它从 GitHub 下载本仓库。没有 Git?见[不用 Git 安装](#不用-git-安装)。
+- [uv](https://docs.astral.sh/uv/)（`winget install astral-sh.uv` / `brew install uv`）。uv 会自动管理合适的 Python 运行时，无需单独安装 Python。
+- [Git](https://git-scm.com/downloads)，供 uv 从 GitHub 拉取仓库。没有 Git？见[不用 Git 安装](#不用-git-安装)。
 
-### 1. 安装(一次性)
-
-```sh
-uv tool install git+https://github.com/Echo722/reaper-mcp-bridge
-```
-
-装好后会多出一个 `reaper-mcp-bridge` 命令。agent 在本机直接运行它,之后断网也能用。如果提示找不到命令,运行 `uv tool update-shell` 后重新打开终端。
-
-### 2. 把 Lua 桥装进 REAPER(一次性)
+### 1. 安装 CLI（一次性）
 
 ```sh
-reaper-mcp-bridge install-bridge --autostart
+uv tool install git+https://github.com/Echo722/reaper-cli
 ```
 
-自动探测 REAPER 安装位置(便携版加 `--reaper-dir "D:\REAPER"`),把桥脚本拷进 `Scripts/` 并设置开机自动加载。重启 REAPER,控制台应显示:
+装好后终端即拥有 `reaper-cli` 命令。若提示找不到命令，运行 `uv tool update-shell` 后重新打开终端。
 
-```
-[MCP] bridge listening @ <...>/Scripts/reaper_mcp_bridge_data
-```
-
-验证链路:
+### 2. 将 Lua 桥装进 REAPER（一次性）
 
 ```sh
-reaper-mcp-bridge doctor
+reaper-cli install-bridge --autostart
 ```
 
-### 3. 接入 agent(二选一)
+自动探测 REAPER 安装位置（便携版请加 `--reaper-dir "D:\REAPER"`），将 `reaper_cli_bridge.lua` 与 `json.lua` 拷入 `Scripts/` 并配置启动自动加载。重启 REAPER，控制台应显示：
 
-#### 方式 A: 注册为 MCP stdio 服务
+```
+[ReaperCLI] bridge listening @ <...>/Scripts/reaper_cli_bridge_data
+```
 
-**Claude Code**
+验证连通性：
 
 ```sh
-claude mcp add --scope user reaper -- reaper-mcp-bridge
+reaper-cli doctor
 ```
 
-**Claude Desktop**——把 [examples/claude_desktop_config.example.json](examples/claude_desktop_config.example.json) 合并进你的 `claude_desktop_config.json`,完全退出再重启 Desktop。
+### 3. 安装 Agent Skill（一次性）
 
-**Codex CLI**——在 `~/.codex/config.toml` 里加(见 [examples/codex_config.example.toml](examples/codex_config.example.toml)):
-
-```toml
-[mcp_servers.reaper]
-command = "reaper-mcp-bridge"
-```
-
-**Google Antigravity**——在 `~/.gemini/config/mcp_config.json` 中加入(可在界面 **Additional Options (...) > MCP Servers** 查看状态):
-
-```json
-{
-  "mcpServers": {
-    "reaper": {
-      "command": "reaper-mcp-bridge"
-    }
-  }
-}
-```
-
-**Cursor**——在 `~/.cursor/mcp.json`(全局)或 `<项目根目录>/.cursor/mcp.json`(项目级)的 `"mcpServers"` 下加入同样的 `"reaper"` 配置。
-
-**Gemini CLI**——在 `~/.gemini/settings.json` 的 `"mcpServers"` 下加入同样的 `"reaper"` 配置(在会话中输入 `/mcp` 验证连通)。
-
-**其他支持 stdio 的 MCP 客户端**(VS Code 的 Cline / Roo Code 插件、OpenCode 等)同理:命令填 `reaper-mcp-bridge`,不带参数。若客户端未继承终端 `PATH`,改填完整路径(`uv tool dir --bin` 会打印它所在的目录)。
-
-#### 方式 B: CLI + Skill 模式(省上下文 token)
-
-如果你使用的是带终端能力的 Coding Agent(Claude Code、Codex、Antigravity、Cursor、Gemini CLI 等),不想在每次对话都常驻加载 50 多个工具 Schema,可以直接一条命令安装内置的 [skills/reaper-mcp-bridge/SKILL.md](skills/reaper-mcp-bridge/SKILL.md):
+一条命令将内置的 [skills/reaper-cli/SKILL.md](skills/reaper-cli/SKILL.md) 安装到对应 Coding Agent 的全局技能目录：
 
 ```sh
-reaper-mcp-bridge install-skill                      # ~/.agents/skills/ (默认: Antigravity、Codex、OpenCode 等通用)
-reaper-mcp-bridge install-skill --target antigravity # ~/.gemini/config/skills/
-reaper-mcp-bridge install-skill --target claude      # ~/.claude/skills/
-reaper-mcp-bridge install-skill --target cursor      # ~/.cursor/skills/
-reaper-mcp-bridge install-skill --target gemini      # ~/.gemini/skills/
-reaper-mcp-bridge install-skill --dir /custom/skills # 自定义目录
+reaper-cli install-skill                      # ~/.agents/skills/ (默认：Antigravity、Codex、OpenCode 等通用)
+reaper-cli install-skill --target antigravity # ~/.gemini/config/skills/
+reaper-cli install-skill --target claude      # ~/.claude/skills/
+reaper-cli install-skill --target codex       # ~/.codex/skills/
+reaper-cli install-skill --target cursor      # ~/.cursor/skills/
+reaper-cli install-skill --target gemini      # ~/.gemini/skills/
+reaper-cli install-skill --dir /custom/skills # 自定义目录
 ```
 
-装好后在任意文件夹开对话都能通过 CLI 操控 REAPER:
+### 4. 开始使用
+
+可在任意目录通过命令行直接调用，或用自然语言让 Agent 操作：
 
 ```sh
-reaper-mcp-bridge tools
-reaper-mcp-bridge call get_project_info
-reaper-mcp-bridge call measure_items_loudness '{"check_silence": true}'
-reaper-mcp-bridge eval "return reaper.GetNumTracks()" --no-undo
+reaper-cli tools
+reaper-cli tools --json
+reaper-cli call get_project_info
+reaper-cli call measure_items_loudness '{"check_silence": true}'
+reaper-cli eval "return reaper.CountTracks(0)" --no-undo
 ```
 
-> **Windows PowerShell 提示:** PowerShell 5.1 调用原生命令时会剥掉未转义的双引号,建议通过管道传参(`'{"check_silence": true}' | reaper-mcp-bridge call measure_items_loudness --args-file -`)或转义引号(`'{\"check_silence\": true}'`)。
+> **Windows PowerShell 提示：** PowerShell 5.1 调用原生 `.exe` 时会剥掉未转义的内部双引号，建议通过标准输入传参（`'{"check_silence": true}' | reaper-cli call measure_items_loudness --args-file -`）或转义双引号（`'{\"check_silence\": true}'`）。
 
-### 4. 开始用
+常见自然语言指令示例：
 
-打开 REAPER,对 agent 说:
-
-- "看一下当前工程:列出所有轨道,告诉我大致结构。"
-- "检查当前所有音频 item 的 LUFS 和 True Peak,标记是否有削波或静音素材。"
-- "新建一条叫 Drums 的轨道,颜色设成暗红色。"
-- "在轨道 0 插一段 4 小节的 C–Am–F–G 进行,每个和弦一小节。"
-- "把所有 region 重命名成 `Take_$num` 格式,从 01 开始。"
-- "把所有 region 导出到 `D:\bounces\session1\`,文件名用 region 名字。"
+- "看一下当前 REAPER 工程：列出所有轨道，告诉我大致结构。"
+- "检查当前所有音频 item 的 LUFS 和 True Peak，标记是否有削波或静音素材。"
+- "新建一条叫 Drums 的轨道，颜色设成暗红色。"
+- "在轨道 0 插一段 4 小节的 C–Am–F–G 进行，每个和弦一小节。"
+- "把所有 region 重命名成 `Take_$num` 格式，从 01 开始。"
+- "把所有 region 导出到 `D:\bounces\session1\`，文件名用 region 名字。"
 
 ## 更新
 
 ```sh
-uv tool upgrade reaper-mcp-bridge
+uv tool upgrade reaper-cli
 ```
 
-然后重启 agent(或重连 `reaper` 服务),让它启动新版本。
+如果新版本更新了 Lua 桥脚本或 `SKILL.md`，重跑一次 `reaper-cli install-bridge --autostart` 和 `reaper-cli install-skill` 即可同步。
 
 ## 不用 Git 安装
 
-改用 GitHub 上 `main` 分支的 zip 下载地址安装:
+直接通过 GitHub `main` 分支源码压缩包安装：
 
 ```sh
-uv tool install https://github.com/Echo722/reaper-mcp-bridge/archive/refs/heads/main.zip
+uv tool install https://github.com/Echo722/reaper-cli/archive/refs/heads/main.zip
 ```
 
-更新时在同一条命令后面加上 `--reinstall`。其余步骤和[快速开始](#快速开始)一样。
+更新时在同一条命令后加上 `--reinstall`。
 
 ## 工具速览
 
@@ -164,53 +127,53 @@ uv tool install https://github.com/Echo722/reaper-mcp-bridge/archive/refs/heads/
 | 批量 | `batch_rename_items`, `batch_rename_regions`, `rename_regions`, `batch_export_regions`, `normalize_loudness`, `apply_template` |
 | 音频分析 / QC | `measure_items_loudness` |
 
-其余 ReaScript 操作由 `reaper_eval` 兜底,参考 [ReaScript API](https://www.reaper.fm/sdk/reascript/reascripthelp.html)。
+其余 ReaScript 操作均可通过 `reaper-cli eval`（`reaper_eval`）一行跑完，参考 [ReaScript API](https://www.reaper.fm/sdk/reascript/reascripthelp.html)。
 
 ## 安全
 
-**`reaper_eval` 等于在你机器上执行任意代码。** REAPER 内的 Lua 环境可以访问 `os`、`io` 等——任何被允许调用本 server 的 agent 原则上都能以你的身份运行任意命令。这是设计使然(逃生口让工具集保持完备),在预期用法下没有问题:你自己操作的、可信的本机 agent。**不要**把本 server 暴露给不可信的客户端;如果希望 `reaper_eval` 有人工把关,请在 agent 的工具权限里设置。
+**`reaper-cli eval` 可以在本机 REAPER 的 Lua 环境中执行任意代码**（包含 `os`、`io` 等标准库）。这是为了让本机可信 Agent 拥有完整 ReaScript 能力而保留的逃生口。请勿将桥接数据目录暴露在不可信进程或公共网络共享目录中。
 
 ## 并发
 
-可以同时给多个 agent 注册(甚至同时连接)——每个 agent 拉起自己的 server 进程,请求靠唯一 ID 互不冲突。但工具**不做跨 agent 协调**:两个 agent 同时改同一个工程会导致 undo 历史交错、选区互踩。建议同一时间只让一个 agent 干活。
+每次 CLI 调用使用独立的 `<uuid>.req.json` / `<uuid>.res.json` 文件通信，磁盘层面不会冲突；但多个 Agent 同时修改同一个 REAPER 工程会导致 Undo 历史交错或选区互踩，建议同一时刻只让一个 Agent 编辑工程。
 
 ## 自定义桥目录
 
-桥数据目录默认在 `<REAPER resource path>/Scripts/reaper_mcp_bridge_data`,`install-bridge` 会记录实际位置,Python 端自动找到它(解析顺序:env `REAPER_MCP_BRIDGE_DIR` > locator 文件 > 平台默认)。要挪位置,就在 REAPER 启动环境和 MCP 客户端配置的 `env` 块里同时设 `REAPER_MCP_BRIDGE_DIR`。
+桥数据目录默认位于 `<REAPER resource path>/Scripts/reaper_cli_bridge_data`，`install-bridge` 会将实际路径写入用户级 locator 配置文件，因此便携版 REAPER 也无需手配环境变量（解析优先级：环境变量 `REAPER_CLI_BRIDGE_DIR` > locator 文件 > 平台默认路径）。如需自定义目录，在 REAPER 启动环境与终端环境中同时设置 `REAPER_CLI_BRIDGE_DIR` 即可。
 
 ## 故障排查
 
-- **"timeout waiting for bridge response"**——REAPER 没开或桥脚本没跑。执行 `reaper-mcp-bridge doctor`。
-- **REAPER 控制台没有 `[MCP] bridge listening`**——重跑 `reaper-mcp-bridge install-bridge --autostart` 并重启 REAPER,或在 Actions 列表手动加载 `Scripts/reaper_mcp_bridge.lua`。
-- **REAPER 开着但桥一直不启动**——启动时的对话框(如 "Choose Project" / 崩溃恢复)会阻塞 `__startup.lua`,关掉对话框后桥立即加载。
-- **doctor 显示目录存在但 ping 失败**——核对 REAPER 控制台打印的目录与 doctor 打印的目录是否一致。
+- **"timeout waiting for bridge response"**——REAPER 未启动或桥脚本未加载，执行 `reaper-cli doctor` 检查。
+- **REAPER 控制台没有 `[ReaperCLI] bridge listening`**——重跑 `reaper-cli install-bridge --autostart` 并重启 REAPER，或在 Actions 列表手动加载 `Scripts/reaper_cli_bridge.lua`。
+- **REAPER 开着但 `doctor` 超时**——REAPER 存在模态弹窗（如工程选择框、崩溃恢复、缺失插件提示、渲染统计/覆盖确认弹窗）时会暂停 `reaper.defer()` 循环，关闭弹窗后立即恢复。
+- **`doctor` 显示目录存在但 ping 失败**——核对 REAPER 控制台输出的监听目录与 `reaper-cli doctor` 输出的 `bridge data dir` 是否一致。
 
 ## 开发
 
 ```sh
-git clone https://github.com/Echo722/reaper-mcp-bridge && cd reaper-mcp-bridge
-uv run reaper-mcp-bridge doctor      # 首次运行 uv 自动建环境
-uv run --with pytest pytest          # 单元测试(不需要 REAPER)
-uv run python tests/e2e_ping.py      # 端到端(需 REAPER + 桥在跑)
+git clone https://github.com/Echo722/reaper-cli && cd reaper-cli
+uv run reaper-cli doctor             # 检查桥接状态
+uv run --with pytest pytest          # 运行单元测试（不需要启动 REAPER）
+uv run python tests/e2e_ping.py      # 端到端冒烟测试（需启动 REAPER 并加载桥脚本）
 ```
 
-仓库结构:
+仓库结构：
 
 ```
-server/
-  app.py            # MCPServer 入口 (mcp >= 2.2)
-  cli.py            # CLI 入口: serve / install-bridge / install-skill / doctor / tools / call / eval
+reaper_cli/
+  app.py            # 汇总注册全部领域工具模块
+  registry.py       # 零依赖工具注册器、JSON Schema 生成与参数校验
+  cli.py            # CLI 入口：install-bridge / install-skill / doctor / tools / call / eval
   installer.py      # 跨平台 Lua 桥与 Skill 安装器
   bridge_client.py  # 文件 IPC 客户端与目录解析
-  bridge_lua/       # Lua 桥脚本
-  skill_data/       # 内置 SKILL.md (随包分发供 `install-skill` 安装)
-  tools/            # 分域工具模块 (含 analysis.py)
+  bridge_lua/       # REAPER 内驻 Lua 桥脚本与 json.lua
+  skill_data/       # 随包分发的内置 SKILL.md
+  tools/            # 分域工具模块（project / tracks / editing / midi / mixing / render / batch / analysis）
 skills/
-  reaper-mcp-bridge/SKILL.md  # CLI + Lua eval 工作流 Skill
-examples/           # 客户端配置模板
+  reaper-cli/SKILL.md
 tests/
 ```
 
 ## 许可
 
-MIT。`server/bridge_lua/json.lua` 来自 [rxi/json.lua](https://github.com/rxi/json.lua)(MIT,版权头保留在文件内)。
+MIT。`reaper_cli/bridge_lua/json.lua` 来自 [rxi/json.lua](https://github.com/rxi/json.lua)（MIT，版权声明保留在文件头内）。

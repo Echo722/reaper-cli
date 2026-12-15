@@ -4,15 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server import MCPServer
+from reaper_cli.bridge_client import eval_lua
+from reaper_cli.registry import ToolRegistry
+from reaper_cli.tools._helpers import ANNOT_DESTRUCTIVE, ANNOT_READ_ONLY
 
-from server.bridge_client import eval_lua
-from server.tools._helpers import ANNOT_DESTRUCTIVE, ANNOT_READ_ONLY
 
+def register(registry: ToolRegistry) -> None:
 
-def register(mcp: MCPServer) -> None:
-
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Get an overview of the current REAPER project: file path, sample "
             "rate, length in seconds, play state, track count, region count, "
@@ -46,7 +45,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, label="get_project_info", undo=False)
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "List all tracks with index, name, volume (dB), pan (-1..1), mute, "
             "solo, record arm, color (RGB or null if none), item count, FX names."
@@ -93,7 +92,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, label="list_tracks", undo=False)
 
-    @mcp.tool(
+    @registry.tool(
         description="List all regions in the project: {enum_index, index, name, start_sec, end_sec, color_rgb}.",
         annotations=ANNOT_READ_ONLY,
     )
@@ -122,7 +121,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, label="list_regions", undo=False)
 
-    @mcp.tool(
+    @registry.tool(
         description="List all markers (not regions): {enum_index, index, name, time_sec, color_rgb}.",
         annotations=ANNOT_READ_ONLY,
     )
@@ -148,7 +147,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, label="list_markers", undo=False)
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "List media items in the project. Pass `track_index` (>=0) to limit "
             "to one track or -1 (default) for all tracks. Set `selected_only=true` "
@@ -235,7 +234,7 @@ def register(mcp: MCPServer) -> None:
             undo=False,
         )
 
-    @mcp.tool(
+    @registry.tool(
         description="Save the current project to a specific path (.rpp). Creates parent dirs if needed.",
         annotations=ANNOT_DESTRUCTIVE,
     )
@@ -250,7 +249,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[path], label="save_project_as")
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Create a brand-new empty project in a new tab and switch to it. "
             "Does NOT save the previous project."

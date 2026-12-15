@@ -1,14 +1,14 @@
-# reaper-mcp-bridge
+# Reaper CLI (`reaper-cli`)
 
 [中文文档](README.zh-CN.md)
 
-Control [REAPER](https://www.reaper.fm/) from AI agents — Claude (Desktop / Code), Codex, or any MCP-capable client. Build projects, manage tracks, record and edit, write MIDI, mix, run loudness QC, render, and batch-rename/export — either over MCP or via the zero-overhead CLI + Skill workflow.
+Control [REAPER](https://www.reaper.fm/) from AI coding agents (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, OpenCode, ...) or directly from your terminal. Build projects, manage tracks, record and edit, write MIDI, mix, run loudness QC, render, and batch-rename/export — with **zero external Python dependencies** and **zero idle context token overhead**.
 
 ```
-Claude / Codex / any MCP client (or shell agent via CLI + SKILL.md)
-        │  MCP (stdio, JSON-RPC)  ──or──  reaper-mcp-bridge tools / call / eval
+AI coding agent (via SKILL.md) or terminal user
+        │  reaper-cli tools / call / eval / doctor
         ▼
-Python server / CLI  (this package, mcp >= 2.2)
+Python CLI  (this package — 100% Python stdlib, zero dependencies)
         │  file IPC: writes <id>.req.json / reads <id>.res.json
         ▼
 Lua bridge script  (resident inside REAPER via reaper.defer)
@@ -19,115 +19,78 @@ REAPER
 
 Design highlights:
 
-- **No extra moving parts** — no reapy, no network ports, no firewall prompts. The Python server and REAPER talk through JSON files in a directory.
-- **Two modes of use**:
-  - **MCP stdio server** (`reaper-mcp-bridge`) with `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) so clients can auto-approve read-only inspections while gating destructive actions;
-  - **CLI + Skill mode** (`reaper-mcp-bridge tools` / `call` / `eval` + [skills/reaper-mcp-bridge/SKILL.md](skills/reaper-mcp-bridge/SKILL.md)) for zero idle context token overhead when you only automate REAPER occasionally.
+- **Zero dependencies, no extra moving parts** — pure Python 3.12+ standard library, no reapy, no network ports, no firewall prompts, no background daemon processes. Python and REAPER talk through JSON files in a bridge directory.
+- **Zero idle context overhead** — ships with a bundled Agent Skill ([skills/reaper-cli/SKILL.md](skills/reaper-cli/SKILL.md)) containing workflows and ReaScript pitfalls instead of bloating every conversation turn with 50+ tool JSON schemas.
 - **Two layers of tools**:
-  - ~50+ typed, discoverable, undo-friendly tools (project / tracks / editing / MIDI / mixing / render / batch / audio QC);
-  - `reaper_eval` (`eval` in CLI) as an escape hatch — run arbitrary Lua inside REAPER for anything not covered.
-- **Undoable** — every mutating tool is wrapped in a single REAPER undo block. Ctrl+Z works, and tool names show up in REAPER's undo history.
+  - 50+ typed, discoverable, `[read-only]` / `[write]` / `[destructive]` tagged tools (project / tracks / editing / MIDI / mixing / render / batch / audio QC);
+  - `reaper-cli eval` (`reaper_eval`) as an escape hatch — run arbitrary Lua inside REAPER for anything not covered.
+- **Undoable** — every mutating tool is wrapped in a single REAPER undo block (`ReaperCLI: <label>`). Ctrl+Z works cleanly.
 
 ## Quick start
 
 Prerequisites:
 
 - REAPER
-- [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv` / `brew install uv`). uv fetches a suitable Python and the dependencies on its own, so no separate Python install is needed.
+- [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv` / `brew install uv`). uv fetches a suitable Python on its own, so no separate Python install is needed.
 - [Git](https://git-scm.com/downloads), which uv uses to download this repository. No Git? See [Install without Git](#install-without-git).
 
-### 1. Install the package (once)
+### 1. Install the CLI (once)
 
 ```sh
-uv tool install git+https://github.com/Echo722/reaper-mcp-bridge
+uv tool install git+https://github.com/Echo722/reaper-cli
 ```
 
-This puts a `reaper-mcp-bridge` command on your PATH. Your agent starts it locally, so it keeps working without network access. If the command isn't found afterwards, run `uv tool update-shell` and open a new terminal.
+This puts `reaper-cli` on your `PATH`. If the command isn't found afterwards, run `uv tool update-shell` and open a new terminal.
 
 ### 2. Install the Lua bridge into REAPER (once)
 
 ```sh
-reaper-mcp-bridge install-bridge --autostart
+reaper-cli install-bridge --autostart
 ```
 
-This auto-detects your REAPER install (portable installs: add `--reaper-dir "D:\REAPER"`), copies the bridge script into REAPER's `Scripts/` folder, and wires it to load on startup. Restart REAPER; its console should show:
+This auto-detects your REAPER install (portable installs: add `--reaper-dir "D:\REAPER"`), copies `reaper_cli_bridge.lua` and `json.lua` into REAPER's `Scripts/` folder, and wires it to load on startup. Restart REAPER; its console should show:
 
 ```
-[MCP] bridge listening @ <...>/Scripts/reaper_mcp_bridge_data
+[ReaperCLI] bridge listening @ <...>/Scripts/reaper_cli_bridge_data
 ```
 
 Verify end-to-end:
 
 ```sh
-reaper-mcp-bridge doctor
+reaper-cli doctor
 ```
 
-### 3. Register the server (or use CLI + Skill mode)
+### 3. Install the Agent Skill (once)
 
-#### Option A: Register as an MCP stdio server
-
-**Claude Code**
+Install the bundled [skills/reaper-cli/SKILL.md](skills/reaper-cli/SKILL.md) into your coding agent's global skills directory:
 
 ```sh
-claude mcp add --scope user reaper -- reaper-mcp-bridge
+reaper-cli install-skill                      # ~/.agents/skills/ (default: Antigravity, Codex, OpenCode, etc.)
+reaper-cli install-skill --target antigravity # ~/.gemini/config/skills/
+reaper-cli install-skill --target claude      # ~/.claude/skills/
+reaper-cli install-skill --target codex       # ~/.codex/skills/
+reaper-cli install-skill --target cursor      # ~/.cursor/skills/
+reaper-cli install-skill --target gemini      # ~/.gemini/skills/
+reaper-cli install-skill --dir /custom/skills # custom directory
 ```
-
-**Claude Desktop** — merge [examples/claude_desktop_config.example.json](examples/claude_desktop_config.example.json) into your `claude_desktop_config.json`, then fully quit and relaunch Claude Desktop.
-
-**Codex CLI** — add to `~/.codex/config.toml` (see [examples/codex_config.example.toml](examples/codex_config.example.toml)):
-
-```toml
-[mcp_servers.reaper]
-command = "reaper-mcp-bridge"
-```
-
-**Google Antigravity** — add to `~/.gemini/config/mcp_config.json` (inspectable in the UI under **Additional Options (...) > MCP Servers**):
-
-```json
-{
-  "mcpServers": {
-    "reaper": {
-      "command": "reaper-mcp-bridge"
-    }
-  }
-}
-```
-
-**Cursor** — add the same `"reaper"` block under `"mcpServers"` in `~/.cursor/mcp.json` (global) or `<project>/.cursor/mcp.json` (project).
-
-**Gemini CLI** — add the same `"reaper"` block under `"mcpServers"` in `~/.gemini/settings.json` (verify inside a session with `/mcp`).
-
-**Any other stdio MCP client** (VS Code extensions such as Cline / Roo Code, OpenCode, etc.) — configure a stdio server with command `reaper-mcp-bridge` and no arguments. If a GUI client doesn't inherit your shell `PATH`, give it the full executable path (`uv tool dir --bin` prints the folder it lives in).
-
-#### Option B: CLI + Skill mode (zero idle context overhead)
-
-For coding agents with shell access (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, etc.), you can skip keeping 50+ MCP tool schemas in context on every turn and install the bundled [skills/reaper-mcp-bridge/SKILL.md](skills/reaper-mcp-bridge/SKILL.md) with one command:
-
-```sh
-reaper-mcp-bridge install-skill                      # ~/.agents/skills/ (default: Antigravity, Codex, OpenCode, etc.)
-reaper-mcp-bridge install-skill --target antigravity # ~/.gemini/config/skills/
-reaper-mcp-bridge install-skill --target claude      # ~/.claude/skills/
-reaper-mcp-bridge install-skill --target cursor      # ~/.cursor/skills/
-reaper-mcp-bridge install-skill --target gemini      # ~/.gemini/skills/
-reaper-mcp-bridge install-skill --dir /custom/skills # custom directory
-```
-
-Then drive REAPER from any folder via the CLI:
-
-```sh
-reaper-mcp-bridge tools
-reaper-mcp-bridge call get_project_info
-reaper-mcp-bridge call measure_items_loudness '{"check_silence": true}'
-reaper-mcp-bridge eval "return reaper.GetNumTracks()" --no-undo
-```
-
-> **Windows PowerShell tip:** PowerShell 5.1 strips unescaped inner double quotes when calling native `.exe` tools — either pipe JSON via stdin (`'{"check_silence": true}' | reaper-mcp-bridge call measure_items_loudness --args-file -`) or escape quotes (`'{\"check_silence\": true}'`).
 
 ### 4. Use it
 
-Open REAPER, then ask your agent things like:
+Drive REAPER directly from the CLI or ask your coding agent in natural language:
 
-- "Look at the current project: list all tracks and describe the structure."
+```sh
+reaper-cli tools
+reaper-cli tools --json
+reaper-cli call get_project_info
+reaper-cli call measure_items_loudness '{"check_silence": true}'
+reaper-cli eval "return reaper.CountTracks(0)" --no-undo
+```
+
+> **Windows PowerShell tip:** PowerShell 5.1 strips unescaped inner double quotes when calling native `.exe` tools — either pipe JSON via stdin (`'{"check_silence": true}' | reaper-cli call measure_items_loudness --args-file -`) or escape quotes (`'{\"check_silence\": true}'`).
+
+Example prompts for your agent:
+
+- "Look at the current REAPER project: list all tracks and describe the structure."
 - "Measure loudness and true peak across all items and flag any clipping or silent items."
 - "Create a track called Drums and color it dark red."
 - "Insert a 4-bar C–Am–F–G progression on track 0, one chord per bar."
@@ -137,20 +100,20 @@ Open REAPER, then ask your agent things like:
 ## Updating
 
 ```sh
-uv tool upgrade reaper-mcp-bridge
+uv tool upgrade reaper-cli
 ```
 
-Then restart your agent (or reconnect the `reaper` server) so it starts the new version.
+Re-run `reaper-cli install-bridge --autostart` and `reaper-cli install-skill` if a release updates the Lua bridge or `SKILL.md`.
 
 ## Install without Git
 
 Install from GitHub's zip download of the `main` branch instead:
 
 ```sh
-uv tool install https://github.com/Echo722/reaper-mcp-bridge/archive/refs/heads/main.zip
+uv tool install https://github.com/Echo722/reaper-cli/archive/refs/heads/main.zip
 ```
 
-To update, run the same command with `--reinstall` added. Everything else in [Quick start](#quick-start) stays the same.
+To update, run the same command with `--reinstall` added.
 
 ## Tool overview
 
@@ -166,53 +129,53 @@ To update, run the same command with `--reinstall` added. Everything else in [Qu
 | Batch | `batch_rename_items`, `batch_rename_regions`, `rename_regions`, `batch_export_regions`, `normalize_loudness`, `apply_template` |
 | Analysis / QC | `measure_items_loudness` |
 
-`reaper_eval` covers anything else via the [ReaScript API](https://www.reaper.fm/sdk/reascript/reascripthelp.html).
+`reaper-cli eval` (`reaper_eval`) covers anything else via the [ReaScript API](https://www.reaper.fm/sdk/reascript/reascripthelp.html).
 
 ## Security
 
-**`reaper_eval` is arbitrary code execution on your machine.** The Lua environment inside REAPER has full access to `os`, `io`, etc. — any agent allowed to call this server can, in principle, run any command as you. This is by design (it is the escape hatch that makes the tool set complete), and it is fine for the intended use: a trusted, local agent you operate yourself. Do **not** expose this server to untrusted clients, and review your agent's tool-permission settings if you want a human in the loop for `reaper_eval`.
+**`reaper-cli eval` executes arbitrary Lua inside REAPER on your machine.** REAPER's Lua runtime has full access to `os`, `io`, etc. This is intentional — it is the escape hatch that makes the tool set complete for local workflows you operate yourself. Do not expose this bridge directory to untrusted processes or network shares.
 
 ## Concurrency
 
-Multiple agents can be registered (and even connected) at the same time — each spawns its own server process, and requests never collide thanks to per-request IDs. However, the tools are **not** coordinated across agents: two agents editing the same project simultaneously will interleave undo entries and stomp on each other's selections. Recommended usage: let one agent work at a time.
+Each CLI invocation writes a uniquely named `<uuid>.req.json` and waits for `<uuid>.res.json`, so requests never collide on disk. However, two agents editing the same REAPER project simultaneously will interleave undo entries and stomp on each other's item/track selections — let one agent edit at a time.
 
 ## Custom bridge directory
 
-By default the bridge data dir lives at `<REAPER resource path>/Scripts/reaper_mcp_bridge_data`, and `install-bridge` records its location so the Python side finds it automatically (env `REAPER_MCP_BRIDGE_DIR` > locator file > platform default). To relocate it, set `REAPER_MCP_BRIDGE_DIR` in both the environment REAPER starts from and the `env` block of your MCP client config.
+By default the bridge data dir lives at `<REAPER resource path>/Scripts/reaper_cli_bridge_data`, and `install-bridge` records its location in a per-user locator file so `reaper-cli` finds portable REAPER installs automatically (resolution order: env `REAPER_CLI_BRIDGE_DIR` > locator file > platform default). To relocate it, set `REAPER_CLI_BRIDGE_DIR` in both REAPER's environment and your shell environment.
 
 ## Troubleshooting
 
-- **"timeout waiting for bridge response"** — REAPER isn't open, or the bridge script isn't running. Run `reaper-mcp-bridge doctor`.
-- **No `[MCP] bridge listening` line in REAPER's console** — re-run `reaper-mcp-bridge install-bridge --autostart` and restart REAPER, or load `Scripts/reaper_mcp_bridge.lua` manually via the Actions list.
-- **REAPER is open but the bridge never starts** — a startup dialog (e.g. "Choose Project" / crash recovery) blocks `__startup.lua` until dismissed. Close the dialog; the bridge loads right after.
-- **Doctor says the dir exists but ping fails** — make sure the dir REAPER prints in its console matches the one doctor prints.
+- **"timeout waiting for bridge response"** — REAPER isn't open, or the bridge script isn't running. Run `reaper-cli doctor`.
+- **No `[ReaperCLI] bridge listening` line in REAPER's console** — re-run `reaper-cli install-bridge --autostart` and restart REAPER, or load `Scripts/reaper_cli_bridge.lua` manually via the Actions list.
+- **REAPER is open but the bridge never starts** — a modal dialog (e.g. "Choose Project", crash recovery, missing plugin, or render-stats popup) pauses `reaper.defer()` until dismissed. Close the dialog and retry.
+- **Doctor says the dir exists but ping fails** — make sure the directory REAPER prints in its console matches `bridge data dir` from `reaper-cli doctor`.
 
 ## Development
 
 ```sh
-git clone https://github.com/Echo722/reaper-mcp-bridge && cd reaper-mcp-bridge
-uv run reaper-mcp-bridge doctor      # uv creates the env on first run
+git clone https://github.com/Echo722/reaper-cli && cd reaper-cli
+uv run reaper-cli doctor             # check connectivity
 uv run --with pytest pytest          # unit tests (no REAPER needed)
-uv run python tests/e2e_ping.py      # end-to-end (REAPER + bridge running)
+uv run python tests/e2e_ping.py      # end-to-end smoke test (REAPER + bridge running)
 ```
 
 Repo layout:
 
 ```
-server/
-  app.py            # MCPServer entry point (tool registration, mcp >= 2.2)
-  cli.py            # console entry: serve / install-bridge / install-skill / doctor / tools / call / eval
-  installer.py      # cross-platform Lua bridge & skill installer
-  bridge_client.py  # file IPC client + bridge dir resolution
-  bridge_lua/       # the Lua side (shipped as package data)
-  skill_data/       # bundled SKILL.md (shipped as package data for `install-skill`)
-  tools/            # typed tools by domain (incl. analysis.py)
+reaper_cli/
+  app.py            # Assembles all domain tool modules onto the shared ToolRegistry
+  registry.py       # Zero-dependency tool registry, JSON Schema builder & validator
+  cli.py            # CLI entry point: install-bridge / install-skill / doctor / tools / call / eval
+  installer.py      # Cross-platform Lua bridge & Skill installer
+  bridge_client.py  # File IPC client and bridge directory resolution
+  bridge_lua/       # In-REAPER Lua bridge script + json.lua
+  skill_data/       # Bundled SKILL.md distributed with the package
+  tools/            # Domain tool modules (project, tracks, editing, midi, mixing, render, batch, analysis)
 skills/
-  reaper-mcp-bridge/SKILL.md  # agent skill for CLI + Lua eval workflow
-examples/           # MCP client config templates
+  reaper-cli/SKILL.md
 tests/
 ```
 
 ## License
 
-MIT. `server/bridge_lua/json.lua` is [rxi/json.lua](https://github.com/rxi/json.lua) (MIT, copyright header retained in file).
+MIT. `reaper_cli/bridge_lua/json.lua` is [rxi/json.lua](https://github.com/rxi/json.lua) (MIT, copyright header preserved in file).

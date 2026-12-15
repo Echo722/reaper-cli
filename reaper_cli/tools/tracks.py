@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server import MCPServer
-
-from server.bridge_client import eval_lua
-from server.tools._helpers import (
+from reaper_cli.bridge_client import eval_lua
+from reaper_cli.registry import ToolRegistry
+from reaper_cli.tools._helpers import (
     ANNOT_DESTRUCTIVE,
     ANNOT_MUTATE_ADDITIVE,
     ANNOT_MUTATE_IDEMPOTENT,
@@ -15,9 +14,9 @@ from server.tools._helpers import (
 )
 
 
-def register(mcp: MCPServer) -> None:
+def register(registry: ToolRegistry) -> None:
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Add a new track. `name` is optional. `position` is the 0-based "
             "index where to insert; -1 (default) appends at the end. "
@@ -41,7 +40,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[name, position], label=f"add_track {name}".strip())
 
-    @mcp.tool(
+    @registry.tool(
         description="Delete a track by 0-based index.",
         annotations=ANNOT_DESTRUCTIVE,
     )
@@ -54,7 +53,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[index], label=f"delete_track {index}")
 
-    @mcp.tool(
+    @registry.tool(
         description="Rename a track.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -67,7 +66,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[index, name], label=f"rename_track -> {name}")
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Set track volume in dB. Use -150 for -inf (silent). 0 = unity. "
             "Typical mix range: -60..+12."
@@ -85,7 +84,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[index, db], label=f"set_track_volume {db}dB")
 
-    @mcp.tool(
+    @registry.tool(
         description="Set track pan. -1.0 = full left, 0 = center, 1.0 = full right.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -99,7 +98,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[index, pan], label=f"set_track_pan {pan}")
 
-    @mcp.tool(
+    @registry.tool(
         description="Mute or unmute a track.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -112,7 +111,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[index, muted], label="mute" if muted else "unmute")
 
-    @mcp.tool(
+    @registry.tool(
         description="Solo or unsolo a track.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -125,7 +124,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[index, soloed], label="solo" if soloed else "unsolo")
 
-    @mcp.tool(
+    @registry.tool(
         description="Arm or disarm a track for recording.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -138,7 +137,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[index, armed], label="arm" if armed else "unarm")
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Set track color. r/g/b each 0..255. Use r=g=b=0 to clear (revert to default)."
         ),
@@ -159,7 +158,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[index, cr, cg, cb], label="set_track_color")
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Set folder structure depth for a track. "
             "1 = this track starts a folder, "
@@ -179,7 +178,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[index, depth], label=f"folder_depth={depth}")
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Select tracks by index list (replacing any previous selection). "
             "Pass [] to clear selection."

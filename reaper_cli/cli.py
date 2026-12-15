@@ -1,10 +1,8 @@
-"""Console entry point for reaper-mcp-bridge.
+"""Console entry point for reaper-cli.
 
 Subcommands:
-    serve           Run the MCP server over stdio (default when no args, so
-                    MCP client configs don't need a subcommand).
     install-bridge  Copy the Lua bridge into REAPER and (optionally) auto-start it.
-    install-skill   Install the bundled SKILL.md for CLI + Skill agent workflows.
+    install-skill   Install the bundled SKILL.md for AI coding agent workflows.
     doctor          Diagnose bridge connectivity.
     tools           List registered tools (human-readable table or JSON schemas).
     call            Invoke a registered tool directly from the CLI.
@@ -20,16 +18,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
-def _cmd_serve(_args: argparse.Namespace) -> int:
-    from server.app import main as serve_main
-
-    serve_main()
-    return 0
+from reaper_cli import __version__
 
 
 def _cmd_install_bridge(args: argparse.Namespace) -> int:
-    from server.installer import InstallError, install_bridge
+    from reaper_cli.installer import InstallError, install_bridge
 
     try:
         install_bridge(
@@ -44,7 +37,7 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
 
 
 def _cmd_install_skill(args: argparse.Namespace) -> int:
-    from server.installer import InstallError, install_skill
+    from reaper_cli.installer import InstallError, install_skill
 
     try:
         install_skill(target=args.target, skills_dir=args.dir)
@@ -55,7 +48,7 @@ def _cmd_install_skill(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
-    from server.bridge_client import BridgeError, ping, resolve_bridge_dir
+    from reaper_cli.bridge_client import BridgeError, ping, resolve_bridge_dir
 
     d, source = resolve_bridge_dir()
     print(f"bridge data dir : {d}")
@@ -70,101 +63,42 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         print()
         print("Checklist:")
         print("  - Is REAPER open?")
-        print("  - Did you run `reaper-mcp-bridge install-bridge --autostart` and restart REAPER?")
-        print("  - REAPER's console should show: [MCP] bridge listening @ <dir>")
+        print("  - Did you run `reaper-cli install-bridge --autostart` and restart REAPER?")
+        print("  - REAPER's console should show: [ReaperCLI] bridge listening @ <dir>")
         print("  - That <dir> must match the bridge data dir above.")
         return 1
     print(f"bridge running  : YES (pong, reaper time {info.get('time')})")
     return 0
 
 
-def _annotation_tag(annotations: Any) -> str:
-    if annotations is None:
-        return "write"
-    if getattr(annotations, "read_only_hint", False):
-        return "read-only"
-    if getattr(annotations, "destructive_hint", False):
-        return "destructive"
-    return "write"
-
-
 def _cmd_tools(args: argparse.Namespace) -> int:
-    from server.app import mcp
+    from reaper_cli.app import registry
 
-    tools = asyncio.run(mcp.list_tools())
+    tools = registry.list_tools()
     if args.json:
-        payload = [t.model_dump(by_alias=True, exclude_none=True) for t in tools]
+        payload = [t.to_dict() for t in tools]
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
 
     name_width = max((len(t.name) for t in tools), default=10)
     tag_width = 13  # len("[destructive]")
     for t in tools:
-        tag = f"[{_annotation_tag(t.annotations)}]"
+        tag = f"[{t.annotations.tag}]"
         desc = (t.description or "").strip().splitlines()[0] if t.description else ""
         print(f"{t.name:<{name_width}}  {tag:<{tag_width}}  {desc}")
     return 0
 
 
-def _extract_text_blocks(content: list[Any]) -> list[str]:
-    texts: list[str] = []
-    for item in content:
-        text = getattr(item, "text", None)
-        texts.append(text if text is not None else str(item))
-    return texts
-
-
-def _unwrap_call_result(tool_name: str, res: Any, tool_meta: Any) -> Any:
-    structured = getattr(res, "structured_content", None)
-    if structured is not None:
-        schema = getattr(tool_meta, "output_schema", None) if tool_meta else None
-        props = schema.get("properties", {}) if isinstance(schema, dict) else {}
-        if (
-            isinstance(structured, dict)
-            and len(structured) == 1
-            and "result" in structured
-            and set(props.keys()) == {"result"}
-        ):
-            return structured["result"]
-        return structured
-
-    texts = _extract_text_blocks(getattr(res, "content", []) or [])
-    if not texts:
-        return None
-    if len(texts) == 1:
-        try:
-            return json.loads(texts[0])
-        except json.JSONDecodeError:
-            return texts[0]
-
-    parsed: list[Any] = []
-    for t in texts:
-        try:
-            parsed.append(json.loads(t))
-        except json.JSONDecodeError:
-            parsed.append(t)
-    return parsed
-
-
 async def invoke_tool_cli(tool_name: str, arguments: dict[str, Any]) -> tuple[int, str, str]:
-    """Invoke a registered MCP tool and return (exit_code, stdout_text, stderr_text)."""
-    from server.app import mcp
-
-    tools = await mcp.list_tools()
-    tool_map = {t.name: t for t in tools}
+    """Invoke a registered tool and return (exit_code, stdout_text, stderr_text)."""
+    from reaper_cli.app import registry
 
     try:
-        res = await mcp.call_tool(tool_name, arguments)
+        value = await registry.call_tool(tool_name, arguments)
     except Exception as e:
         cause = e.__cause__ or e
         return 1, "", f"error: {cause}"
 
-    if getattr(res, "is_error", False):
-        texts = _extract_text_blocks(getattr(res, "content", []) or [])
-        msg = "\n".join(texts).strip() or "tool returned an error"
-        return 1, "", f"error: {msg}"
-
-    value = _unwrap_call_result(tool_name, res, tool_map.get(tool_name))
     if isinstance(value, str):
         return 0, value, ""
     return 0, json.dumps(value, indent=2, ensure_ascii=False), ""
@@ -216,7 +150,7 @@ def _read_lua_source(code_arg: str | None, file_arg: str | None) -> str:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
-    from server.bridge_client import eval_lua
+    from reaper_cli.bridge_client import eval_lua
 
     try:
         lua_code = _read_lua_source(args.code, args.file)
@@ -256,12 +190,16 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="reaper-mcp-bridge",
-        description="MCP server and CLI for controlling the REAPER DAW.",
+        prog="reaper-cli",
+        description="Zero-dependency CLI for controlling the REAPER DAW.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     sub = parser.add_subparsers(dest="command")
-
-    sub.add_parser("serve", help="run the MCP server over stdio (default)")
 
     p_install = sub.add_parser(
         "install-bridge", help="install the Lua bridge into REAPER"
@@ -306,7 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tools.add_argument(
         "--json",
         action="store_true",
-        help="emit full MCP tool schemas as JSON",
+        help="emit full tool input schemas and annotations as JSON",
     )
 
     p_call = sub.add_parser("call", help="invoke a registered tool from the CLI")
@@ -361,16 +299,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    command = args.command or "serve"
+    if not args.command:
+        parser.print_help()
+        sys.exit(0)
+
     handler = {
-        "serve": _cmd_serve,
         "install-bridge": _cmd_install_bridge,
         "install-skill": _cmd_install_skill,
         "doctor": _cmd_doctor,
         "tools": _cmd_tools,
         "call": _cmd_call,
         "eval": _cmd_eval,
-    }[command]
+    }[args.command]
     sys.exit(handler(args))
 
 

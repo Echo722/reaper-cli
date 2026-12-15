@@ -4,17 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server import MCPServer
+from reaper_cli.bridge_client import eval_lua
+from reaper_cli.registry import ToolRegistry
+from reaper_cli.tools._helpers import ANNOT_MUTATE_ADDITIVE, ANNOT_MUTATE_IDEMPOTENT
 
-from server.bridge_client import eval_lua
-from server.tools._helpers import ANNOT_MUTATE_ADDITIVE, ANNOT_MUTATE_IDEMPOTENT
 
-
-def register(mcp: MCPServer) -> None:
+def register(registry: ToolRegistry) -> None:
 
     # --- transport -----------------------------------------------------------
 
-    @mcp.tool(
+    @registry.tool(
         description="Start playback from the edit cursor.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -24,7 +23,7 @@ def register(mcp: MCPServer) -> None:
             label="play", undo=False,
         )
 
-    @mcp.tool(
+    @registry.tool(
         description="Stop playback or recording.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -34,7 +33,7 @@ def register(mcp: MCPServer) -> None:
             label="stop", undo=False,
         )
 
-    @mcp.tool(
+    @registry.tool(
         description="Start recording on all armed tracks.",
         annotations=ANNOT_MUTATE_ADDITIVE,
     )
@@ -44,7 +43,7 @@ def register(mcp: MCPServer) -> None:
             label="record", undo=False,
         )
 
-    @mcp.tool(
+    @registry.tool(
         description="Move the edit cursor to `time_sec`.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -57,7 +56,7 @@ def register(mcp: MCPServer) -> None:
 
     # --- time selection ------------------------------------------------------
 
-    @mcp.tool(
+    @registry.tool(
         description="Set the time selection (loop range) in seconds.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -68,7 +67,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[start_sec, end_sec], label="set_time_selection")
 
-    @mcp.tool(
+    @registry.tool(
         description="Clear the time selection.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -78,7 +77,7 @@ def register(mcp: MCPServer) -> None:
 
     # --- items ---------------------------------------------------------------
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Split every item that crosses `time_sec` at that time. If "
             "`selected_only` is true, only split currently-selected items. "
@@ -111,7 +110,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[time_sec, selected_only], label="split_at_cursor")
 
-    @mcp.tool(
+    @registry.tool(
         description="Shift the position of all currently selected items by `delta_sec` seconds.",
         annotations=ANNOT_MUTATE_ADDITIVE,
     )
@@ -128,7 +127,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[delta_sec], label=f"move_selected {delta_sec}s")
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Set fade-in and fade-out (seconds) on every selected media item. "
             "Pass -1 for either to leave it unchanged."
@@ -152,7 +151,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[fade_in_sec, fade_out_sec], label="set_fades")
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Glue (consolidate) currently selected items. Each contiguous group "
             "on a track becomes one item. Useful after a lot of editing."
@@ -167,7 +166,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, label="glue_items")
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Set the record input for a track (`I_RECINPUT` bitmask): "
             "-1 = no input (none), 0..N-1 = mono audio input, "
@@ -186,7 +185,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[track_index, input], label="set_record_input")
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Select items on a track by index range. Pass start=-1, end=-1 to "
             "select all items on the track. `replace` = clear other selections first."

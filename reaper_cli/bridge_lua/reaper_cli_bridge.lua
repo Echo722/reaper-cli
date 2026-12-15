@@ -1,9 +1,9 @@
 --[[
-  reaper_mcp_bridge.lua
+  reaper_cli_bridge.lua
 
-  In-REAPER service that talks to the external Python MCP server via JSON files
-  exchanged in a "bridge directory". Polls each defer tick (~30Hz) for
-  *.req.json, dispatches, and writes *.res.json atomically.
+  In-REAPER service that talks to the external Python `reaper-cli` tool via
+  JSON files exchanged in a "bridge directory". Polls each defer tick (~30Hz)
+  for *.req.json, dispatches, and writes *.res.json atomically.
 
   Protocol:
     request  : { id, kind = "eval" | "ping", code?, args?, label?, undo? }
@@ -11,8 +11,8 @@
     `args` (any JSON-encodable table) is exposed inside the eval env as `args`.
 
   Bridge dir resolution (first match wins):
-    1. env REAPER_MCP_BRIDGE_DIR
-    2. <REAPER resource path>/Scripts/reaper_mcp_bridge_data
+    1. env REAPER_CLI_BRIDGE_DIR
+    2. <REAPER resource path>/Scripts/reaper_cli_bridge_data
 ]]
 
 ------------------------------------------------------------------------------
@@ -27,7 +27,7 @@ end
 package.path = script_dir() .. "?.lua;" .. package.path
 local ok_json, json = pcall(require, "json")
 if not ok_json then
-  reaper.ShowConsoleMsg("[MCP] failed to load json.lua: " .. tostring(json) .. "\n")
+  reaper.ShowConsoleMsg("[ReaperCLI] failed to load json.lua: " .. tostring(json) .. "\n")
   return
 end
 
@@ -44,9 +44,9 @@ local function join(a, b)
   return a .. sep .. b
 end
 
-local bridge_dir = os.getenv("REAPER_MCP_BRIDGE_DIR")
+local bridge_dir = os.getenv("REAPER_CLI_BRIDGE_DIR")
 if not bridge_dir or bridge_dir == "" then
-  bridge_dir = join(reaper.GetResourcePath(), "Scripts" .. path_sep() .. "reaper_mcp_bridge_data")
+  bridge_dir = join(reaper.GetResourcePath(), "Scripts" .. path_sep() .. "reaper_cli_bridge_data")
 end
 -- normalize: drop trailing slash
 if bridge_dir:sub(-1) == "/" or bridge_dir:sub(-1) == "\\" then
@@ -128,7 +128,7 @@ local function run_eval(code, label, want_undo, args)
     end,
   }, { __index = _G })
 
-  local chunk, cerr = load(code, "=mcp_eval", "t", env)
+  local chunk, cerr = load(code, "=reaper_cli_eval", "t", env)
   if not chunk then
     return false, nil, "compile error: " .. tostring(cerr), table.concat(console_buf, "\n")
   end
@@ -136,7 +136,7 @@ local function run_eval(code, label, want_undo, args)
   if want_undo then reaper.Undo_BeginBlock() end
   local results = { pcall(chunk) }
   if want_undo then
-    reaper.Undo_EndBlock("MCP: " .. (label or "eval"), -1)
+    reaper.Undo_EndBlock("ReaperCLI: " .. (label or "eval"), -1)
   end
 
   local ok = table.remove(results, 1)
@@ -202,7 +202,7 @@ local function sweep_previous_session()
     os.remove(join(bridge_dir, name))
   end
   if #names > 0 then
-    reaper.ShowConsoleMsg("[MCP] swept " .. #names .. " stale file(s)\n")
+    reaper.ShowConsoleMsg("[ReaperCLI] swept " .. #names .. " stale file(s)\n")
   end
 end
 
@@ -270,7 +270,7 @@ local function tick()
     for _, name in ipairs(items) do
       local ok_proc, perr = pcall(process_one, name)
       if not ok_proc then
-        reaper.ShowConsoleMsg("[MCP] process_one error: " .. tostring(perr) .. "\n")
+        reaper.ShowConsoleMsg("[ReaperCLI] process_one error: " .. tostring(perr) .. "\n")
       end
     end
   end
@@ -283,8 +283,8 @@ local function tick()
 end
 
 pcall(sweep_previous_session)
-reaper.ShowConsoleMsg("[MCP] bridge listening @ " .. bridge_dir .. "\n")
+reaper.ShowConsoleMsg("[ReaperCLI] bridge listening @ " .. bridge_dir .. "\n")
 reaper.atexit(function()
-  reaper.ShowConsoleMsg("[MCP] bridge stopped\n")
+  reaper.ShowConsoleMsg("[ReaperCLI] bridge stopped\n")
 end)
 tick()

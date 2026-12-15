@@ -6,10 +6,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server import MCPServer
-
-from server.bridge_client import eval_lua
-from server.tools._helpers import ANNOT_DESTRUCTIVE, ANNOT_READ_ONLY, ToolValueError
+from reaper_cli.bridge_client import eval_lua
+from reaper_cli.registry import ToolRegistry
+from reaper_cli.tools._helpers import ANNOT_DESTRUCTIVE, ANNOT_READ_ONLY, ToolValueError
 
 
 # REAPER RENDER_BOUNDSFLAG values:
@@ -65,9 +64,9 @@ def resolve_render_source(source: str) -> int:
     return val
 
 
-def register(mcp: MCPServer) -> None:
+def register(registry: ToolRegistry) -> None:
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Trigger a render using REAPER's current render-dialog settings "
             "(action 42230, auto-closes render progress). Note: REAPER modal "
@@ -84,7 +83,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, label="render", undo=False, timeout=300.0)
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Render to a directory with the given bounds and file pattern. "
             "`bounds` ∈ {'entire_project','time_selection','all_regions',"
@@ -187,7 +186,7 @@ def register(mcp: MCPServer) -> None:
             timeout=300.0,  # rendering can take a while
         )
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Get the current render settings: render_settings bitmask, source name, "
             "bounds flag, output file/dir, pattern, sample rate, channels."

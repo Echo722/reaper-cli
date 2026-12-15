@@ -1,6 +1,6 @@
-"""Cross-platform installer for the in-REAPER Lua bridge.
+"""Cross-platform installer for the in-REAPER Lua bridge and Agent Skill.
 
-Copies the bundled Lua files (server/bridge_lua/) into REAPER's Scripts
+Copies the bundled Lua files (reaper_cli/bridge_lua/) into REAPER's Scripts
 folder, optionally wires up auto-start via Scripts/__startup.lua, and writes a
 locator file so the Python side can find the bridge data dir without env vars
 — including for portable REAPER installs.
@@ -13,17 +13,19 @@ import sys
 from importlib import resources
 from pathlib import Path
 
-from server.bridge_client import (
+from reaper_cli.bridge_client import (
     BRIDGE_DATA_DIRNAME,
     default_resource_dir,
+    read_legacy_locator,
     read_locator,
     write_locator,
 )
 
-LUA_FILES = ("json.lua", "reaper_mcp_bridge.lua")
+LUA_FILES = ("json.lua", "reaper_cli_bridge.lua")
+LEGACY_LUA_FILE = "reaper_mcp_bridge.lua"
 STARTUP_LINE = (
-    'dofile(reaper.GetResourcePath() .. "/Scripts/reaper_mcp_bridge.lua")'
-    "  -- reaper-mcp-bridge"
+    'dofile(reaper.GetResourcePath() .. "/Scripts/reaper_cli_bridge.lua")'
+    "  -- reaper-cli"
 )
 
 
@@ -38,7 +40,8 @@ def find_resource_dir(
     """Locate REAPER's resource directory (where Scripts/ and reaper.ini live).
 
     Priority: explicit --resource-dir > --reaper-dir (portable detection) >
-    platform default. Portable installs keep reaper.ini next to the program.
+    prior locator > platform default. Portable installs keep reaper.ini next to
+    the program.
     """
     if resource_dir:
         return Path(resource_dir)
@@ -64,7 +67,7 @@ def find_resource_dir(
     # A previous install recorded where the bridge lives — stick to it. This
     # matters when a stale standard-install dir (%APPDATA%\REAPER) coexists
     # with the portable install actually in use.
-    prior = read_locator()
+    prior = read_locator() or read_legacy_locator()
     if prior is not None:
         res = prior.parent.parent  # <resource>/Scripts/<data dir>
         if (res / "Scripts").is_dir():
@@ -85,8 +88,17 @@ def _ensure_autostart(scripts_dir: Path) -> str:
     startup = scripts_dir / "__startup.lua"
     if startup.exists():
         existing = startup.read_text(encoding="utf-8")
-        if re.search(r"reaper_mcp_bridge\.lua", existing):
+        if re.search(r"reaper_cli_bridge\.lua", existing):
             return f"auto-start already configured in {startup}"
+        if re.search(r"reaper_mcp_bridge\.lua", existing):
+            updated = re.sub(
+                r"^.*reaper_mcp_bridge\.lua.*$",
+                STARTUP_LINE,
+                existing,
+                flags=re.MULTILINE,
+            )
+            startup.write_text(updated, encoding="utf-8")
+            return f"migrated legacy bridge loader in {startup}"
         with startup.open("a", encoding="utf-8", newline="") as f:
             f.write("\r\n" if sys.platform == "win32" else "\n")
             f.write(STARTUP_LINE + ("\r\n" if sys.platform == "win32" else "\n"))
@@ -107,12 +119,20 @@ def install_bridge(
     scripts_dir = res / "Scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
 
-    lua_root = resources.files("server").joinpath("bridge_lua")
+    lua_root = resources.files("reaper_cli").joinpath("bridge_lua")
     for name in LUA_FILES:
         src = lua_root.joinpath(name)
         dst = scripts_dir / name
         dst.write_bytes(src.read_bytes())
         print(f"copied : {name} -> {dst}")
+
+    legacy_script = scripts_dir / LEGACY_LUA_FILE
+    if legacy_script.exists():
+        try:
+            legacy_script.unlink()
+            print(f"removed legacy : {legacy_script}")
+        except OSError:
+            pass
 
     if autostart:
         print(_ensure_autostart(scripts_dir))
@@ -129,13 +149,13 @@ def install_bridge(
         print("  1. Restart REAPER - the bridge loads automatically.")
     else:
         print("  1. In REAPER: Actions -> Show action list -> Load ReaScript ->")
-        print(f"     {scripts_dir / 'reaper_mcp_bridge.lua'} -> Run")
+        print(f"     {scripts_dir / 'reaper_cli_bridge.lua'} -> Run")
         print("     (re-run `install-bridge --autostart` to make this automatic)")
-    print("  2. Verify with: reaper-mcp-bridge doctor")
+    print("  2. Verify with: reaper-cli doctor")
     return data_dir
 
 
-SKILL_NAME = "reaper-mcp-bridge"
+SKILL_NAME = "reaper-cli"
 SKILL_TARGETS = ("agents", "antigravity", "claude", "codex", "cursor", "gemini")
 
 
@@ -166,12 +186,12 @@ def install_skill(
     dst = root / SKILL_NAME / "SKILL.md"
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    src = resources.files("server").joinpath("skill_data", "SKILL.md")
+    src = resources.files("reaper_cli").joinpath("skill_data", "SKILL.md")
     dst.write_bytes(src.read_bytes())
 
     print(f"installed skill : {dst}")
     print()
     print("Next steps:")
-    print("  1. Make sure the bridge is running: reaper-mcp-bridge doctor")
+    print("  1. Make sure the bridge is running: reaper-cli doctor")
     print("  2. Start a new agent session so the skill is discovered.")
     return dst

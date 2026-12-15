@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server import MCPServer
-
-from server.bridge_client import eval_lua
-from server.tools._helpers import (
+from reaper_cli.bridge_client import eval_lua
+from reaper_cli.registry import ToolRegistry
+from reaper_cli.tools._helpers import (
     ANNOT_DESTRUCTIVE,
     ANNOT_MUTATE_ADDITIVE,
     ANNOT_MUTATE_IDEMPOTENT,
@@ -15,9 +14,9 @@ from server.tools._helpers import (
 )
 
 
-def register(mcp: MCPServer) -> None:
+def register(registry: ToolRegistry) -> None:
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Add an FX plugin to a track. `fx_name` is matched the way REAPER's "
             "FX browser matches: e.g. 'ReaEQ', 'VST:Pro-Q 3', 'ReaComp'. "
@@ -36,7 +35,7 @@ def register(mcp: MCPServer) -> None:
             code, args=[track_index, fx_name], label=f"add_fx {fx_name}"
         )
 
-    @mcp.tool(
+    @registry.tool(
         description="Remove an FX from a track by FX index.",
         annotations=ANNOT_DESTRUCTIVE,
     )
@@ -49,7 +48,7 @@ def register(mcp: MCPServer) -> None:
         """
         return await eval_lua(code, args=[track_index, fx_index], label="remove_fx")
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "List FX on a track. Defaults to `include_params=false` to keep responses "
             "compact on large VST3 plugins. Set `include_params=true` (optionally with "
@@ -120,7 +119,7 @@ def register(mcp: MCPServer) -> None:
             undo=False,
         )
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Set an FX parameter. `normalized=true` (default) means `value` is in "
             "0..1. Set normalized=false to use the plugin's native units. Returns "
@@ -164,7 +163,7 @@ def register(mcp: MCPServer) -> None:
             label=f"set_fx_param {param_index}",
         )
 
-    @mcp.tool(
+    @registry.tool(
         description="Bypass / enable an FX on a track.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )
@@ -179,7 +178,7 @@ def register(mcp: MCPServer) -> None:
             code, args=[track_index, fx_index, enabled], label="set_fx_enabled",
         )
 
-    @mcp.tool(
+    @registry.tool(
         description="Set master track volume in dB. 0 = unity.",
         annotations=ANNOT_MUTATE_IDEMPOTENT,
     )

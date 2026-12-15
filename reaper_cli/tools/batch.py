@@ -5,10 +5,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server import MCPServer
-
-from server.bridge_client import eval_lua
-from server.tools._helpers import (
+from reaper_cli.bridge_client import eval_lua
+from reaper_cli.registry import ToolRegistry
+from reaper_cli.tools._helpers import (
     ANNOT_DESTRUCTIVE,
     ANNOT_MUTATE_ADDITIVE,
     ANNOT_MUTATE_IDEMPOTENT,
@@ -16,7 +15,7 @@ from server.tools._helpers import (
     ToolValueError,
     clamp_rgb,
 )
-from server.tools.render import EMPTY_MATRIX_GUARD_LUA, resolve_render_source
+from reaper_cli.tools.render import EMPTY_MATRIX_GUARD_LUA, resolve_render_source
 
 
 # Loudness target codes accepted by reaper.CalculateNormalization (REAPER 6.40+):
@@ -31,13 +30,13 @@ _NORM_KIND = {
 }
 
 
-def register(mcp: MCPServer) -> None:
+def register(registry: ToolRegistry) -> None:
 
     # ------------------------------------------------------------------
     # Renaming
     # ------------------------------------------------------------------
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Rename items on a track in order. `pattern` supports tokens: "
             "$num (1-based, zero-padded to pad_width), $idx (1-based, no padding), "
@@ -110,7 +109,7 @@ def register(mcp: MCPServer) -> None:
             label="batch_rename_items",
         )
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Rename ALL regions in the project in time order. Pattern tokens: "
             "$num (1-based, zero-padded to pad_width), $idx, $name (original name)."
@@ -171,7 +170,7 @@ def register(mcp: MCPServer) -> None:
             label="batch_rename_regions",
         )
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Precisely rename regions using either an explicit mapping `renames` "
             "([{region_index, name}] or [{enum_index, name}]) OR an ordered list "
@@ -299,7 +298,7 @@ def register(mcp: MCPServer) -> None:
     # Batch export regions
     # ------------------------------------------------------------------
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Render every region in the project to its own file. Uses the "
             "project's currently-configured render FORMAT (configure it once "
@@ -384,7 +383,7 @@ def register(mcp: MCPServer) -> None:
     # LUFS normalization
     # ------------------------------------------------------------------
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Normalize the perceived loudness of audio items by adjusting each item's "
             "volume (D_VOL) to compensate for its active take source loudness. "
@@ -496,7 +495,7 @@ def register(mcp: MCPServer) -> None:
     # Template projects
     # ------------------------------------------------------------------
 
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Build a track layout from a template. `tracks` is a list, processed "
             "in order. Each entry may contain: "

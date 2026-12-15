@@ -1,11 +1,11 @@
-r"""End-to-end smoke test for the REAPER MCP bridge — does NOT go through Claude.
+r"""End-to-end smoke test for Reaper CLI — runs directly against REAPER.
 
 What it does:
   1. Reports which bridge dir the Python side is using.
   2. Sends a `ping` to the in-REAPER Lua bridge.
   3. Runs a tiny eval that returns reaper.GetNumTracks() and the project length.
 
-Run AFTER you have REAPER open with reaper_mcp_bridge.lua loaded.
+Run AFTER you have REAPER open with reaper_cli_bridge.lua loaded.
 
 Usage:
     uv run python tests/e2e_ping.py
@@ -18,10 +18,10 @@ import sys
 import traceback
 from pathlib import Path
 
-# Make `server.*` importable when run as a plain script.
+# Make `reaper_cli.*` importable when run as a plain script.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from server.bridge_client import BridgeError, bridge_dir, eval_lua, ping
+from reaper_cli.bridge_client import BridgeError, bridge_dir, eval_lua, ping
 
 
 async def main() -> int:
@@ -37,7 +37,7 @@ async def main() -> int:
         print(f"     ok: {info}")
     except BridgeError as e:
         print(f"     FAILED: {e}")
-        print("     -> Is REAPER running with reaper_mcp_bridge.lua loaded?")
+        print("     -> Is REAPER running with reaper_cli_bridge.lua loaded?")
         return 1
 
     print("\n[2/2] eval reaper.GetNumTracks() + project length ...")

@@ -1,15 +1,16 @@
 [project]
-name = "reaper-mcp-bridge"
-version = "0.3.0"
-description = "MCP server that lets AI agents (Claude, Codex, ...) control the REAPER DAW via an in-REAPER Lua file bridge"
+name = "reaper-cli"
+version = "0.4.0"
+description = "Zero-dependency CLI and Agent Skill that lets AI coding agents control the REAPER DAW via an in-REAPER Lua file bridge"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-authors = [{ name = "reaper-mcp-bridge contributors" }]
-keywords = ["reaper", "daw", "mcp", "model-context-protocol", "audio", "midi"]
+authors = [{ name = "reaper-cli contributors" }]
+keywords = ["reaper", "daw", "cli", "ai-agent", "skill", "audio", "midi", "reascript"]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: MacOS",
@@ -20,16 +21,14 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: Multimedia :: Sound/Audio",
 ]
-dependencies = [
-    "mcp>=2.2,<3",
-]
+dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/Echo722/reaper-mcp-bridge"
-Issues = "https://github.com/Echo722/reaper-mcp-bridge/issues"
+Homepage = "https://github.com/Echo722/reaper-cli"
+Issues = "https://github.com/Echo722/reaper-cli/issues"
 
 [project.scripts]
-reaper-mcp-bridge = "server.cli:main"
+reaper-cli = "reaper_cli.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -37,7 +36,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["server*"]
+include = ["reaper_cli*"]
 
 [tool.setuptools.package-data]
-server = ["bridge_lua/*.lua", "skill_data/SKILL.md"]
+reaper_cli = ["bridge_lua/*.lua", "skill_data/SKILL.md"]

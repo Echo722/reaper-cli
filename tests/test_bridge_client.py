@@ -14,8 +14,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from server import bridge_client
-from server.bridge_client import (
+from reaper_cli import bridge_client
+from reaper_cli.bridge_client import (
     BridgeError,
     call_sync,
     default_resource_dir,
@@ -62,7 +62,7 @@ class FakeBridge:
 @pytest.fixture
 def bridge_dir(tmp_path, monkeypatch):
     d = tmp_path / "bridge_data"
-    monkeypatch.setenv("REAPER_MCP_BRIDGE_DIR", str(d))
+    monkeypatch.setenv("REAPER_CLI_BRIDGE_DIR", str(d))
     return d
 
 
@@ -134,7 +134,7 @@ def test_args_passed_through(bridge_dir):
 @pytest.fixture
 def isolated_config(tmp_path, monkeypatch):
     """Point the locator config root at a temp dir on every platform."""
-    monkeypatch.delenv("REAPER_MCP_BRIDGE_DIR", raising=False)
+    monkeypatch.delenv("REAPER_CLI_BRIDGE_DIR", raising=False)
     monkeypatch.setattr(
         bridge_client, "_config_root", lambda: tmp_path / "config-root"
     )
@@ -143,7 +143,7 @@ def isolated_config(tmp_path, monkeypatch):
 
 def test_resolution_env_wins(isolated_config, monkeypatch):
     write_locator(isolated_config / "from-locator")
-    monkeypatch.setenv("REAPER_MCP_BRIDGE_DIR", str(isolated_config / "from-env"))
+    monkeypatch.setenv("REAPER_CLI_BRIDGE_DIR", str(isolated_config / "from-env"))
     path, source = resolve_bridge_dir()
     assert path == isolated_config / "from-env"
     assert "env" in source
@@ -158,7 +158,7 @@ def test_resolution_locator_beats_default(isolated_config):
 
 def test_resolution_falls_back_to_platform_default(isolated_config):
     path, source = resolve_bridge_dir()
-    assert path == default_resource_dir() / "Scripts" / "reaper_mcp_bridge_data"
+    assert path == default_resource_dir() / "Scripts" / "reaper_cli_bridge_data"
     assert source == "platform default"
 
 

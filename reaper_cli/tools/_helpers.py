@@ -8,16 +8,15 @@ bugs.
 
 from __future__ import annotations
 
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from reaper_cli.registry import ToolAnnotations, ToolError
 
 
 class ToolValueError(ToolError, ValueError):
-    """Invalid tool argument whose message is surfaced to MCP clients."""
+    """Invalid tool argument whose message is surfaced cleanly to CLI callers."""
 
 
 class ToolNotImplementedError(ToolError, NotImplementedError):
-    """Unsupported tool option whose message is surfaced to MCP clients."""
+    """Unsupported tool option whose message is surfaced cleanly to CLI callers."""
 
 
 ANNOT_READ_ONLY = ToolAnnotations(

@@ -4,15 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server import MCPServer
+from reaper_cli.bridge_client import eval_lua
+from reaper_cli.registry import ToolRegistry
+from reaper_cli.tools._helpers import ANNOT_READ_ONLY
 
-from server.bridge_client import eval_lua
-from server.tools._helpers import ANNOT_READ_ONLY
 
+def register(registry: ToolRegistry) -> None:
 
-def register(mcp: MCPServer) -> None:
-
-    @mcp.tool(
+    @registry.tool(
         description=(
             "Read-only audio QC measurement for media items (LUFS-I, Peak dBFS, "
             "True Peak dBTP, clipping flag, and optional leading/trailing silence scan). "

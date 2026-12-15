@@ -1,8 +1,9 @@
-"""Unit tests for MCPServer tool registration, ToolAnnotations, Tier A/C fixes, and CLI."""
+"""Unit tests for zero-dependency ToolRegistry, ToolAnnotations, domain tools, installer, and CLI."""
 
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import subprocess
 import sys
@@ -15,9 +16,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from server import cli  # noqa: E402
-from server.app import mcp  # noqa: E402
-from server.tools import batch, editing, midi, mixing, project, render, tracks, analysis  # noqa: E402
+from reaper_cli import __version__, cli  # noqa: E402
+from reaper_cli.app import registry  # noqa: E402
+from reaper_cli.bridge_client import BridgeError  # noqa: E402
+from reaper_cli.registry import ToolError  # noqa: E402
+from reaper_cli.tools import analysis, batch, editing, midi, mixing, project, render, tracks  # noqa: E402
+from reaper_cli.tools._helpers import ToolValueError  # noqa: E402
 from test_bridge_client import FakeBridge  # noqa: E402
 
 
@@ -39,19 +43,20 @@ def _capture_eval(monkeypatch, module, return_value: Any = None) -> list[dict[st
 
 
 # ---------------------------------------------------------------------------
-# Tool registration & ToolAnnotations
+# Tool registration, schemas & annotations
 # ---------------------------------------------------------------------------
 
 def test_all_tools_registered_with_annotations():
-    tools = asyncio.run(mcp.list_tools())
+    tools = registry.list_tools()
     by_name = {t.name: t for t in tools}
 
     expected_new = {"list_items", "rename_regions", "measure_items_loudness"}
     assert expected_new.issubset(by_name.keys())
-    assert len(tools) >= 53
+    assert len(tools) == 53
 
     for name, tool in by_name.items():
         assert tool.annotations is not None, f"{name} missing ToolAnnotations"
+        assert tool.input_schema["type"] == "object"
 
     read_only_names = {
         "ping",
@@ -68,19 +73,39 @@ def test_all_tools_registered_with_annotations():
     for name in read_only_names:
         assert by_name[name].annotations.read_only_hint is True, f"{name} should be read_only"
         assert by_name[name].annotations.destructive_hint is False, f"{name} should not be destructive"
+        assert by_name[name].annotations.tag == "read-only"
 
     destructive_names = {"delete_track", "remove_fx", "new_project", "reaper_eval"}
     for name in destructive_names:
         assert by_name[name].annotations.destructive_hint is True, f"{name} should be destructive"
+        assert by_name[name].annotations.tag == "destructive"
+
+
+def test_registry_argument_validation():
+    with pytest.raises(ToolError, match="unknown tool"):
+        asyncio.run(registry.call_tool("does_not_exist", {}))
+
+    with pytest.raises(ToolError, match="missing required argument"):
+        asyncio.run(registry.call_tool("delete_track", {}))
+
+    with pytest.raises(ToolError, match="unknown argument"):
+        asyncio.run(registry.call_tool("ping", {"extra": 1}))
+
+    # bool must NOT be silently accepted as int or float
+    with pytest.raises(ToolError, match="must be an integer"):
+        asyncio.run(registry.call_tool("delete_track", {"index": True}))
+
+    with pytest.raises(ToolError, match="must be a number"):
+        asyncio.run(registry.call_tool("set_cursor", {"time_sec": False}))
 
 
 # ---------------------------------------------------------------------------
-# Tier A & Tier C tool fixes
+# Domain tool behaviors & ReaScript safety fixes
 # ---------------------------------------------------------------------------
 
 def test_normalize_loudness_uses_pcm_source_and_startoffs(monkeypatch):
     calls = _capture_eval(monkeypatch, batch, {"processed": 0, "successful": 0})
-    asyncio.run(mcp.call_tool("normalize_loudness", {"target_db": -16.0, "kind": "LUFS-I"}))
+    asyncio.run(registry.call_tool("normalize_loudness", {"target_db": -16.0, "kind": "LUFS-I"}))
     assert len(calls) == 1
     code = calls[0]["code"]
     assert "GetActiveTake" in code
@@ -90,7 +115,7 @@ def test_normalize_loudness_uses_pcm_source_and_startoffs(monkeypatch):
 
 
 def test_set_record_input_docstring_fixed():
-    tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+    tools = {t.name: t for t in registry.list_tools()}
     desc = tools["set_record_input"].description or ""
     assert "-1 to set to MIDI" not in desc
     assert "6112" in desc
@@ -99,34 +124,34 @@ def test_set_record_input_docstring_fixed():
 
 def test_track_color_uses_colortonative_and_clamps(monkeypatch):
     calls = _capture_eval(monkeypatch, tracks, {})
-    asyncio.run(mcp.call_tool("set_track_color", {"index": 0, "r": 300, "g": -5, "b": 128}))
+    asyncio.run(registry.call_tool("set_track_color", {"index": 0, "r": 300, "g": -5, "b": 128}))
     assert calls[0]["args"] == [0, 255, 0, 128]
     assert "ColorToNative" in calls[0]["code"]
 
     batch_calls = _capture_eval(monkeypatch, batch, {})
-    asyncio.run(mcp.call_tool("apply_template", {"tracks": [{"name": "SFX", "color": [999, 10, -2]}]}))
+    asyncio.run(registry.call_tool("apply_template", {"tracks": [{"name": "SFX", "color": [999, 10, -2]}]}))
     assert batch_calls[0]["args"][0][0]["color_rgb"] == [255, 10, 0]
     assert "ColorToNative" in batch_calls[0]["code"]
 
 
 def test_batch_rename_uses_function_callback_gsub(monkeypatch):
     calls = _capture_eval(monkeypatch, batch, {})
-    asyncio.run(mcp.call_tool("batch_rename_items", {"pattern": "SFX_$num_$name"}))
+    asyncio.run(registry.call_tool("batch_rename_items", {"pattern": "SFX_$num_$name"}))
     assert 'gsub("%$(%a+)", function' in calls[0]["code"]
     assert ':gsub("%$name"' not in calls[0]["code"]
 
-    asyncio.run(mcp.call_tool("batch_rename_regions", {"pattern": "R_$num_$name"}))
+    asyncio.run(registry.call_tool("batch_rename_regions", {"pattern": "R_$num_$name"}))
     assert 'gsub("%$(%a+)", function' in calls[1]["code"]
     assert ':gsub("%$name"' not in calls[1]["code"]
 
 
 def test_list_fx_defaults_compact_and_supports_formatted_filter(monkeypatch):
     calls = _capture_eval(monkeypatch, mixing, [])
-    asyncio.run(mcp.call_tool("list_fx", {"track_index": 0}))
+    asyncio.run(registry.call_tool("list_fx", {"track_index": 0}))
     assert calls[0]["args"] == [0, False, "", 100]
 
     asyncio.run(
-        mcp.call_tool(
+        registry.call_tool(
             "list_fx",
             {"track_index": 1, "include_params": True, "param_filter": "Gain", "max_params": 25},
         )
@@ -137,22 +162,22 @@ def test_list_fx_defaults_compact_and_supports_formatted_filter(monkeypatch):
 
 def test_quantize_midi_validation_and_lua_guards(monkeypatch):
     calls = _capture_eval(monkeypatch, midi, {})
-    with pytest.raises(Exception) as ei:
-        asyncio.run(mcp.call_tool("quantize_midi_item", {"track_index": 0, "item_index": 0, "grid_qn": 0}))
-    assert "grid_qn" in str(ei.value.__cause__ or ei.value)
+    with pytest.raises(ToolError) as ei:
+        asyncio.run(registry.call_tool("quantize_midi_item", {"track_index": 0, "item_index": 0, "grid_qn": 0}))
+    assert "grid_qn" in str(ei.value)
 
-    asyncio.run(mcp.call_tool("quantize_midi_item", {"track_index": 0, "item_index": 0, "grid_qn": 0.25}))
+    asyncio.run(registry.call_tool("quantize_midi_item", {"track_index": 0, "item_index": 0, "grid_qn": 0.25}))
     assert "if not tr then error" in calls[0]["code"]
     assert "if not item then error" in calls[0]["code"]
 
 
 def test_render_timeouts_and_restore_settings(monkeypatch):
     calls = _capture_eval(monkeypatch, render, {})
-    asyncio.run(mcp.call_tool("render_with_current_settings", {}))
+    asyncio.run(registry.call_tool("render_with_current_settings", {}))
     assert calls[0]["timeout"] >= 300.0
 
     asyncio.run(
-        mcp.call_tool(
+        registry.call_tool(
             "render",
             {"output_dir": "D:/out", "restore_settings": True, "source": "master"},
         )
@@ -164,24 +189,19 @@ def test_render_timeouts_and_restore_settings(monkeypatch):
     assert "EnumRegionRenderMatrix" in calls[1]["code"]
     assert "if restore then" in calls[1]["code"]
 
-    from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
-    from server.bridge_client import BridgeError
-    from server.tools._helpers import ToolValueError
-
     assert issubclass(BridgeError, ToolError) and issubclass(BridgeError, RuntimeError)
     assert issubclass(ToolValueError, ToolError) and issubclass(ToolValueError, ValueError)
 
     with pytest.raises(ToolError) as ei:
-        asyncio.run(mcp.call_tool("render", {"output_dir": "D:/out", "source": "bad_source"}))
-    assert not isinstance(ei.value, UnexpectedToolError)
+        asyncio.run(registry.call_tool("render", {"output_dir": "D:/out", "source": "bad_source"}))
     assert "source must be one of" in str(ei.value)
 
-    asyncio.run(mcp.call_tool("get_render_settings", {}))
+    asyncio.run(registry.call_tool("get_render_settings", {}))
     assert "RENDER_SETTINGS" in calls[2]["code"]
 
     batch_calls = _capture_eval(monkeypatch, batch, {})
     asyncio.run(
-        mcp.call_tool(
+        registry.call_tool(
             "batch_export_regions",
             {"output_dir": "D:/out", "restore_settings": True, "source": "master"},
         )
@@ -196,19 +216,19 @@ def test_render_timeouts_and_restore_settings(monkeypatch):
 def test_rename_regions_validation_and_lua(monkeypatch):
     calls = _capture_eval(monkeypatch, batch, {})
 
-    with pytest.raises(Exception):
-        asyncio.run(mcp.call_tool("rename_regions", {}))
+    with pytest.raises(ToolError):
+        asyncio.run(registry.call_tool("rename_regions", {}))
 
-    with pytest.raises(Exception):
+    with pytest.raises(ToolError):
         asyncio.run(
-            mcp.call_tool(
+            registry.call_tool(
                 "rename_regions",
                 {"renames": [{"region_index": 1, "name": "A"}], "names_in_order": ["A"]},
             )
         )
 
     asyncio.run(
-        mcp.call_tool(
+        registry.call_tool(
             "rename_regions",
             {"names_in_order": ["Hit_01", "Hit_02"], "only_unnamed": True},
         )
@@ -219,7 +239,7 @@ def test_rename_regions_validation_and_lua(monkeypatch):
 
 def test_measure_items_loudness_read_only_and_safe(monkeypatch):
     calls = _capture_eval(monkeypatch, analysis, {})
-    asyncio.run(mcp.call_tool("measure_items_loudness", {"check_silence": True}))
+    asyncio.run(registry.call_tool("measure_items_loudness", {"check_silence": True}))
     code = calls[0]["code"]
     assert calls[0]["undo"] is False
     assert "RENDER_STATS" not in code
@@ -231,15 +251,27 @@ def test_measure_items_loudness_read_only_and_safe(monkeypatch):
 
 def test_list_items_read_only(monkeypatch):
     calls = _capture_eval(monkeypatch, project, [])
-    asyncio.run(mcp.call_tool("list_items", {"track_index": 0, "selected_only": True}))
+    asyncio.run(registry.call_tool("list_items", {"track_index": 0, "selected_only": True}))
     assert calls[0]["undo"] is False
     assert calls[0]["args"] == [0, True]
     assert "GetMediaSourceFileName" in calls[0]["code"]
 
 
 # ---------------------------------------------------------------------------
-# CLI subcommands & reaper_cli.py wrapper (end-to-end with FakeBridge)
+# CLI subcommands, `-m reaper_cli`, installer migration & Skill packaging
 # ---------------------------------------------------------------------------
+
+def test_cli_help_and_version(capsys):
+    with pytest.raises(SystemExit) as se_help:
+        cli.main([])
+    assert se_help.value.code == 0
+    assert "reaper-cli" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as se_ver:
+        cli.main(["--version"])
+    assert se_ver.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
 
 def test_cli_tools_list(capsys):
     with pytest.raises(SystemExit) as se:
@@ -260,7 +292,7 @@ def test_cli_tools_list(capsys):
 
 def test_cli_call_and_eval_with_fake_bridge(tmp_path, monkeypatch, capsys):
     bdir = tmp_path / "bridge"
-    monkeypatch.setenv("REAPER_MCP_BRIDGE_DIR", str(bdir))
+    monkeypatch.setenv("REAPER_CLI_BRIDGE_DIR", str(bdir))
 
     def respond(req):
         if req["kind"] == "ping":
@@ -283,7 +315,7 @@ def test_cli_call_and_eval_with_fake_bridge(tmp_path, monkeypatch, capsys):
         assert se.value.code == 0
         assert json.loads(capsys.readouterr().out) == {"pong": True, "time": 12.5}
 
-        # 2. call list_tracks unwraps {"result": [...]} into clean JSON array
+        # 2. call list_tracks returns clean JSON array
         with pytest.raises(SystemExit) as se:
             cli.main(["call", "list_tracks"])
         assert se.value.code == 0
@@ -313,9 +345,10 @@ def test_cli_call_and_eval_with_fake_bridge(tmp_path, monkeypatch, capsys):
         assert se.value.code == 0
         assert json.loads(capsys.readouterr().out)["tracks"] == 3
 
-        # 6. reaper_cli.py backward-compatible wrapper
+        # 6. `python -m reaper_cli call ping`
         proc = subprocess.run(
-            [sys.executable, str(ROOT / "reaper_cli.py"), "ping"],
+            [sys.executable, "-m", "reaper_cli", "call", "ping"],
+            cwd=str(ROOT),
             capture_output=True,
             text=True,
             check=False,
@@ -331,7 +364,6 @@ def test_cli_call_and_eval_with_fake_bridge(tmp_path, monkeypatch, capsys):
         assert se.value.code == 0
         assert json.loads(capsys.readouterr().out)[0]["name"] == "SFX"
 
-        import io
         monkeypatch.setattr(sys, "stdin", io.StringIO("\ufeff{}"))
         with pytest.raises(SystemExit) as se:
             cli.main(["call", "ping", "--args-file", "-"])
@@ -352,15 +384,49 @@ def test_cli_call_and_eval_with_fake_bridge(tmp_path, monkeypatch, capsys):
         assert json.loads(capsys.readouterr().out)["tracks"] == 3
 
 
+def test_install_bridge_migrates_legacy_mcp_bridge(tmp_path, monkeypatch, capsys):
+    from reaper_cli import bridge_client
+    from reaper_cli.installer import install_bridge
+
+    monkeypatch.setattr(bridge_client, "_config_root", lambda: tmp_path / "cfg")
+
+    res_dir = tmp_path / "REAPER"
+    scripts_dir = res_dir / "Scripts"
+    scripts_dir.mkdir(parents=True)
+    (res_dir / "reaper.ini").write_text("[reaper]\n", encoding="utf-8")
+
+    # Simulate legacy reaper_mcp_bridge setup alongside unrelated startup lines
+    legacy_lua = scripts_dir / "reaper_mcp_bridge.lua"
+    legacy_lua.write_text("-- old bridge", encoding="utf-8")
+    startup = scripts_dir / "__startup.lua"
+    startup.write_text(
+        'dofile(reaper.GetResourcePath() .. "/Scripts/reaper_mcp_bridge.lua")  -- reaper-mcp\n'
+        "-- other custom startup\n",
+        encoding="utf-8",
+    )
+
+    data_dir = install_bridge(reaper_dir=str(res_dir), autostart=True)
+    assert data_dir == scripts_dir / "reaper_cli_bridge_data"
+    assert (scripts_dir / "reaper_cli_bridge.lua").is_file()
+    assert (scripts_dir / "json.lua").is_file()
+    assert not legacy_lua.exists()
+
+    updated_startup = startup.read_text(encoding="utf-8")
+    assert "reaper_cli_bridge.lua" in updated_startup
+    assert "reaper_mcp_bridge.lua" not in updated_startup
+    assert "-- other custom startup" in updated_startup
+    capsys.readouterr()
+
+
 def test_bundled_skill_matches_repo_skill():
-    packaged = ROOT / "server" / "skill_data" / "SKILL.md"
-    repo_skill = ROOT / "skills" / "reaper-mcp-bridge" / "SKILL.md"
+    packaged = ROOT / "reaper_cli" / "skill_data" / "SKILL.md"
+    repo_skill = ROOT / "skills" / "reaper-cli" / "SKILL.md"
     assert packaged.is_file() and repo_skill.is_file()
     assert packaged.read_bytes() == repo_skill.read_bytes()
 
 
 def test_install_skill_cli_and_targets(tmp_path, capsys):
-    from server.installer import InstallError, SKILL_TARGETS, skill_target_dir
+    from reaper_cli.installer import InstallError, SKILL_TARGETS, skill_target_dir
 
     for target in SKILL_TARGETS:
         p = skill_target_dir(target)
@@ -374,7 +440,7 @@ def test_install_skill_cli_and_targets(tmp_path, capsys):
         cli.main(["install-skill", "--dir", str(skills_root)])
     assert se.value.code == 0
 
-    installed = skills_root / "reaper-mcp-bridge" / "SKILL.md"
+    installed = skills_root / "reaper-cli" / "SKILL.md"
     assert installed.is_file()
-    assert installed.read_bytes() == (ROOT / "server" / "skill_data" / "SKILL.md").read_bytes()
+    assert installed.read_bytes() == (ROOT / "reaper_cli" / "skill_data" / "SKILL.md").read_bytes()
     assert "installed skill" in capsys.readouterr().out

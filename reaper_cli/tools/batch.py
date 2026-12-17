@@ -11,11 +11,51 @@ from reaper_cli.tools._helpers import (
     ANNOT_DESTRUCTIVE,
     ANNOT_MUTATE_ADDITIVE,
     ANNOT_MUTATE_IDEMPOTENT,
-    ToolNotImplementedError,
     ToolValueError,
     clamp_rgb,
 )
-from reaper_cli.tools.render import EMPTY_MATRIX_GUARD_LUA, resolve_render_source
+from reaper_cli.tools.render import (
+    EMPTY_MATRIX_GUARD_LUA,
+    OFFLINE_MEDIA_CHECK_LUA,
+    resolve_render_source,
+)
+
+
+_LUA_MAGIC_CHARS = frozenset("^$()%.[]+-")
+_UTF8_ANY_CHAR_SENTINEL = "__REAPER_CLI_UTF8_Q__"
+
+
+def _ascii_lower(s: str) -> str:
+    """Fold ASCII A-Z to a-z so Python preprocessing matches Lua's byte-level `:lower()`."""
+    return "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in s)
+
+
+def _compile_region_matcher(only_matching: str) -> tuple[str, str]:
+    """Compile `only_matching` into ('none'|'substr'|'glob', pattern_ascii_lower).
+
+    Plain strings use literal case-insensitive substring matching (safe on
+    hyphens, '%', brackets, and Unicode); strings containing '*' or '?' are
+    converted into an anchored Lua pattern where '?' expands inside Lua to
+    `utf8.charpattern` (matching one full ASCII or multi-byte UTF-8 character)
+    and all Lua magic chars are escaped.
+    """
+    if not only_matching:
+        return "none", ""
+    low = _ascii_lower(only_matching)
+    if "*" not in low and "?" not in low:
+        return "substr", low
+    out = ["^"]
+    for ch in low:
+        if ch == "*":
+            out.append(".*")
+        elif ch == "?":
+            out.append(_UTF8_ANY_CHAR_SENTINEL)
+        elif ch in _LUA_MAGIC_CHARS:
+            out.append("%" + ch)
+        else:
+            out.append(ch)
+    out.append("$")
+    return "glob", "".join(out)
 
 
 # Loudness target codes accepted by reaper.CalculateNormalization (REAPER 6.40+):
@@ -300,14 +340,21 @@ def register(registry: ToolRegistry) -> None:
 
     @registry.tool(
         description=(
-            "Render every region in the project to its own file. Uses the "
-            "project's currently-configured render FORMAT (configure it once "
-            "in REAPER's Render dialog, then this temporarily changes bounds + "
-            "output dir + pattern). `file_name_pattern` supports REAPER "
-            "wildcards: default '$region' = filename equals region name. "
+            "Render project regions to individual files using the project's "
+            "currently-configured render FORMAT. Filter which regions are exported "
+            "with `region_indices` (list of REAPER region IDs), `region_names` "
+            "(exact names), and/or `only_matching` (case-insensitive substring or "
+            "'*'/'?' wildcard glob) so untouched regions are not re-rendered. "
+            "`file_name_pattern` supports REAPER wildcards (default '$region'). "
             "Optional `source` overrides RENDER_SETTINGS (e.g. 'master' if the "
-            "project defaults to an empty Region Render Matrix). "
-            "Restores prior render settings afterwards when `restore_settings=true`."
+            "project defaults to an empty Region Render Matrix). Checks active items "
+            "for offline/missing media beforehand when `check_offline_media=true`. "
+            "Restores prior render settings and Region Render Matrix afterwards when "
+            "`restore_settings=true` (note: when `source='region_matrix'` is used with "
+            "region filtering, REAPER's `EnumRegionRenderMatrix` API does not expose "
+            "per-cell mono/stereo overrides on temporarily excluded regions, so those "
+            "cells restore with default track channel routing; `source='master'` leaves "
+            "any existing Region Render Matrix untouched)."
         ),
         annotations=ANNOT_DESTRUCTIVE,
     )
@@ -317,49 +364,325 @@ def register(registry: ToolRegistry) -> None:
         only_matching: str = "",
         restore_settings: bool = True,
         source: str = "",
+        region_indices: list[int] | None = None,
+        region_names: list[str] | None = None,
+        check_offline_media: bool = True,
     ) -> dict[str, Any]:
-        if only_matching:
-            # Documented but not implemented — surface clearly.
-            raise ToolNotImplementedError(
-                "only_matching filtering isn't supported by REAPER's render-pattern "
-                "API in a portable way. Rename matching regions first, or use "
-                "selected_regions bounds via render() after a manual selection."
-            )
+        if region_indices is not None and len(region_indices) == 0:
+            raise ToolValueError("region_indices must not be empty when provided")
+        if region_names is not None and len(region_names) == 0:
+            raise ToolValueError("region_names must not be empty when provided")
+
+        match_mode, match_pat = _compile_region_matcher(only_matching)
         src_flag = resolve_render_source(source)
         code = (
             r"""
-            local out_dir  = args[1]
-            local pattern  = args[2]
-            local restore  = args[3]
-            local src_flag = args[4]
+            local out_dir    = args[1]
+            local pattern    = args[2]
+            local restore    = args[3]
+            local src_flag   = args[4]
+            local match_mode = args[6]
+            local match_pat  = args[7]
+            local rgn_idxs   = args[8]
+            local rgn_names  = args[9]
+            local chk_media  = args[10]
 
             local prev_settings = reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", 0, false)
             local eff_settings  = (src_flag >= 0) and src_flag or prev_settings
             """
             + EMPTY_MATRIX_GUARD_LUA
+            + OFFLINE_MEDIA_CHECK_LUA
             + r"""
-            local prev_bounds = reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 0, false)
-            local _, prev_file = reaper.GetSetProjectInfo_String(0, "RENDER_FILE", "", false)
-            local _, prev_pat  = reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", "", false)
+            -- Enumerate all project regions in timeline order
+            local all_regions = {}
+            local unique_rgn_ids = {}
+            local seen_rgn_id = {}
+            local _, nm, nr = reaper.CountProjectMarkers(0)
+            for i = 0, nm + nr - 1 do
+                local _, is_rgn, pos, rgnend, name, idx = reaper.EnumProjectMarkers3(0, i)
+                if is_rgn then
+                    all_regions[#all_regions + 1] = {
+                        enum_index = i,
+                        region_index = idx,
+                        start_sec = pos,
+                        end_sec = rgnend,
+                        name = name or "",
+                    }
+                    if not seen_rgn_id[idx] then
+                        seen_rgn_id[idx] = true
+                        unique_rgn_ids[#unique_rgn_ids + 1] = idx
+                    end
+                end
+            end
+            table.sort(all_regions, function(a, b) return a.start_sec < b.start_sec end)
+
+            local has_explicit = (rgn_idxs ~= nil) or (rgn_names ~= nil)
+            local has_filter   = has_explicit or (match_mode ~= "none")
+
+            if has_filter and #all_regions == 0 then
+                error("project has no regions to export")
+            end
+
+            local idx_set = nil
+            if rgn_idxs ~= nil then
+                idx_set = {}
+                for _, id in ipairs(rgn_idxs) do idx_set[id] = false end
+            end
+            local name_set = nil
+            if rgn_names ~= nil then
+                name_set = {}
+                for _, nm_req in ipairs(rgn_names) do name_set[nm_req] = false end
+            end
+
+            local lua_glob_pat = match_pat
+            if match_mode == "glob" then
+                local u8_pat = (utf8 and utf8.charpattern) or "."
+                lua_glob_pat = match_pat:gsub("__REAPER_CLI_UTF8_Q__", function() return u8_pat end)
+            end
+
+            local matched_regions = {}
+            local matched_id_set = {}
+            local unmatched_id_set = {}
+
+            for _, r in ipairs(all_regions) do
+                local explicit_ok = true
+                if has_explicit then
+                    explicit_ok = false
+                    if idx_set and idx_set[r.region_index] ~= nil then
+                        idx_set[r.region_index] = true
+                        explicit_ok = true
+                    end
+                    if name_set and name_set[r.name] ~= nil then
+                        name_set[r.name] = true
+                        explicit_ok = true
+                    end
+                end
+
+                local pat_ok = true
+                if match_mode == "substr" then
+                    pat_ok = (string.find(r.name:lower(), match_pat, 1, true) ~= nil)
+                elseif match_mode == "glob" then
+                    pat_ok = (string.find(r.name:lower(), lua_glob_pat) ~= nil)
+                end
+
+                if explicit_ok and pat_ok then
+                    matched_regions[#matched_regions + 1] = r
+                    matched_id_set[r.region_index] = true
+                else
+                    unmatched_id_set[r.region_index] = true
+                end
+            end
+
+            if idx_set then
+                local missing = {}
+                for _, id in ipairs(rgn_idxs) do
+                    if not idx_set[id] then missing[#missing + 1] = tostring(id) end
+                end
+                if #missing > 0 then
+                    error("requested region_indices not found in project: " .. table.concat(missing, ", "))
+                end
+            end
+            if name_set then
+                local missing = {}
+                for _, nm_req in ipairs(rgn_names) do
+                    if not name_set[nm_req] then missing[#missing + 1] = string.format("%q", nm_req) end
+                end
+                if #missing > 0 then
+                    error("requested region_names not found in project: " .. table.concat(missing, ", "))
+                end
+            end
+            if has_filter and #matched_regions == 0 then
+                error("no regions matched filter")
+            end
+
+            if chk_media and #matched_regions > 0 then
+                local wins = {}
+                for _, r in ipairs(matched_regions) do
+                    wins[#wins + 1] = { r.start_sec, r.end_sec }
+                end
+                _check_offline_media(wins, false)
+            end
+
+            local prev_bounds   = reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 0, false)
+            local _, prev_file  = reaper.GetSetProjectInfo_String(0, "RENDER_FILE", "", false)
+            local _, prev_pat   = reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", "", false)
+            local prev_spos     = reaper.GetSetProjectInfo(0, "RENDER_STARTPOS", 0, false)
+            local prev_epos     = reaper.GetSetProjectInfo(0, "RENDER_ENDPOS", 0, false)
+            local prev_tailflag = reaper.GetSetProjectInfo(0, "RENDER_TAILFLAG", 0, false)
+            local prev_tailms   = reaper.GetSetProjectInfo(0, "RENDER_TAILMS", 0, false)
 
             reaper.RecursiveCreateDirectory(out_dir, 0)
-            if src_flag >= 0 then
-                reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", src_flag, true)
-            end
-            reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 3, true)  -- all regions
-            reaper.GetSetProjectInfo_String(0, "RENDER_FILE", out_dir, true)
-            reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", pattern, true)
 
-            local ok_cmd, err_cmd = pcall(reaper.Main_OnCommand, 42230, 0)
-
-            if restore then
-                reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", prev_settings, true)
-                reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", prev_bounds, true)
-                reaper.GetSetProjectInfo_String(0, "RENDER_FILE", prev_file, true)
-                reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", prev_pat, true)
+            -- Inspect whether the project already has custom Region Render Matrix assignments.
+            -- EnumRegionRenderMatrix does not expose per-cell channel flags (mono/stereo), so if
+            -- a Master export runs on a project with pre-existing matrix entries, we use the
+            -- non-matrix custom-bounds path to leave the user's matrix 100% untouched.
+            local has_existing_matrix = false
+            if type(reaper.EnumRegionRenderMatrix) == "function" then
+                for _, rgn_id in ipairs(unique_rgn_ids) do
+                    if reaper.EnumRegionRenderMatrix(0, rgn_id, 0) ~= nil then
+                        has_existing_matrix = true
+                        break
+                    end
+                end
             end
+
+            local id_collision = false
+            for id, _ in pairs(matched_id_set) do
+                if unmatched_id_set[id] then
+                    id_collision = true
+                    break
+                end
+            end
+
+            local SOURCE_MASK = 1 | 2 | 8 | 32 | 64 | 128
+            local eff_int = math.floor(eff_settings)
+            local is_master_src = ((eff_int & SOURCE_MASK) == 0)
+            local is_matrix_src = ((eff_int & 8) ~= 0)
+            -- Preserve higher RENDER_SETTINGS option bits (metadata, 2nd-pass, mono-media) when setting matrix bit 8
+            local matrix_render_settings = (eff_int & (~SOURCE_MASK)) | 8
+
+            local can_use_matrix = (
+                has_filter
+                and (not id_collision)
+                and ((is_master_src and (not has_existing_matrix)) or is_matrix_src)
+                and type(reaper.SetRegionRenderMatrix) == "function"
+                and type(reaper.EnumRegionRenderMatrix) == "function"
+            )
+
+            local saved_matrix = {}
+            local temp_added = {}
+
+            local function sanitize_filename_token(s)
+                local cleaned = (s or ""):gsub('[\\/:*?"<>|]', "_")
+                return cleaned
+            end
+
+            local ok_cmd, err_cmd = pcall(function()
+                if not has_filter then
+                    if src_flag >= 0 then
+                        reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", src_flag, true)
+                    end
+                    reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 3, true)  -- all regions
+                    reaper.GetSetProjectInfo_String(0, "RENDER_FILE", out_dir, true)
+                    reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", pattern, true)
+                    reaper.Main_OnCommand(42230, 0)
+                elseif can_use_matrix then
+                    if is_matrix_src then
+                        -- Snapshot and temporarily remove only UNMATCHED regions so matched regions keep exact channel flags
+                        for _, rgn_id in ipairs(unique_rgn_ids) do
+                            if not matched_id_set[rgn_id] then
+                                local k = 0
+                                local tracks_for_rgn = {}
+                                while true do
+                                    local tr = reaper.EnumRegionRenderMatrix(0, rgn_id, k)
+                                    if not tr then break end
+                                    tracks_for_rgn[#tracks_for_rgn + 1] = tr
+                                    k = k + 1
+                                end
+                                if #tracks_for_rgn > 0 then
+                                    saved_matrix[rgn_id] = tracks_for_rgn
+                                    for _, tr in ipairs(tracks_for_rgn) do
+                                        reaper.SetRegionRenderMatrix(0, rgn_id, tr, -1)
+                                    end
+                                end
+                            else
+                                if reaper.EnumRegionRenderMatrix(0, rgn_id, 0) == nil then
+                                    error(string.format(
+                                        "matched region_index %d has no tracks assigned in Region Render Matrix; pass source='master' or assign tracks first",
+                                        rgn_id
+                                    ))
+                                end
+                            end
+                        end
+                    else
+                        local master_tr = reaper.GetMasterTrack(0)
+                        for rgn_id, _ in pairs(matched_id_set) do
+                            reaper.SetRegionRenderMatrix(0, rgn_id, master_tr, 1)
+                            temp_added[#temp_added + 1] = { rgn_id, master_tr }
+                        end
+                    end
+
+                    reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", matrix_render_settings, true)
+                    reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 3, true)
+                    reaper.GetSetProjectInfo_String(0, "RENDER_FILE", out_dir, true)
+                    reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", pattern, true)
+                    reaper.Main_OnCommand(42230, 0)
+                else
+                    -- Non-matrix per-region custom-bounds path (preserves pre-existing Region Render Matrix,
+                    -- handles duplicate region IDs and non-master sources, and applies region tail + filename sanitization)
+                    if src_flag >= 0 then
+                        reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", src_flag, true)
+                    end
+                    -- Bit 3 (value 8) in RENDER_TAILFLAG enables tail for all-regions render in REAPER
+                    local rgn_tail_sec = 0.0
+                    if (math.floor(prev_tailflag) & 8) ~= 0 and prev_tailms and prev_tailms > 0 then
+                        rgn_tail_sec = prev_tailms / 1000.0
+                    end
+                    reaper.GetSetProjectInfo(0, "RENDER_TAILFLAG", 0, true)
+                    reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 0, true)
+                    reaper.GetSetProjectInfo_String(0, "RENDER_FILE", out_dir, true)
+                    for k, r in ipairs(matched_regions) do
+                        local r_num = string.format("%02d", r.region_index)
+                        local safe_name = sanitize_filename_token(r.name)
+                        local tokens = {
+                            region = (safe_name ~= "") and safe_name or ("region_" .. r_num),
+                            regionnumber = r_num,
+                            idx = tostring(k),
+                        }
+                        local resolved_pat = pattern:gsub("%$(%a+)", function(tok)
+                            return tokens[tok] or ("$" .. tok)
+                        end)
+                        reaper.GetSetProjectInfo(0, "RENDER_STARTPOS", r.start_sec, true)
+                        reaper.GetSetProjectInfo(0, "RENDER_ENDPOS", r.end_sec + rgn_tail_sec, true)
+                        reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", resolved_pat, true)
+                        reaper.Main_OnCommand(42230, 0)
+                    end
+                end
+            end)
+
+            -- Always restore temporary Region Render Matrix mutations
+            if #temp_added > 0 or next(saved_matrix) ~= nil then
+                for _, pair in ipairs(temp_added) do
+                    pcall(reaper.SetRegionRenderMatrix, 0, pair[1], pair[2], -1)
+                end
+                for rgn_id, tr_list in pairs(saved_matrix) do
+                    for _, tr in ipairs(tr_list) do
+                        pcall(reaper.SetRegionRenderMatrix, 0, rgn_id, tr, 1)
+                    end
+                end
+            end
+
+            if restore or has_filter then
+                if restore then
+                    reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", prev_settings, true)
+                    reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", prev_bounds, true)
+                    reaper.GetSetProjectInfo_String(0, "RENDER_FILE", prev_file, true)
+                    reaper.GetSetProjectInfo_String(0, "RENDER_PATTERN", prev_pat, true)
+                    reaper.GetSetProjectInfo(0, "RENDER_STARTPOS", prev_spos, true)
+                    reaper.GetSetProjectInfo(0, "RENDER_ENDPOS", prev_epos, true)
+                    reaper.GetSetProjectInfo(0, "RENDER_TAILFLAG", prev_tailflag, true)
+                else
+                    reaper.GetSetProjectInfo(0, "RENDER_TAILFLAG", prev_tailflag, true)
+                    if can_use_matrix and not is_matrix_src then
+                        -- Even if restore_settings=false, don't leave RENDER_SETTINGS stuck on an empty matrix (8)
+                        reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", eff_settings, true)
+                    end
+                end
+            end
+
             if not ok_cmd then
                 error(err_cmd)
+            end
+
+            local exported = {}
+            for i, r in ipairs(matched_regions) do
+                exported[i] = {
+                    region_index = r.region_index,
+                    name = r.name,
+                    start_sec = r.start_sec,
+                    end_sec = r.end_sec,
+                }
             end
 
             return {
@@ -368,12 +691,27 @@ def register(registry: ToolRegistry) -> None:
                 source = args[5],
                 render_settings = eff_settings,
                 restored_settings = restore,
+                filtered = has_filter,
+                total_regions = #all_regions,
+                exported_count = #exported,
+                exported_regions = exported,
             }
         """
         )
         return await eval_lua(
             code,
-            args=[output_dir, file_name_pattern, restore_settings, src_flag, source or None],
+            args=[
+                output_dir,
+                file_name_pattern,
+                restore_settings,
+                src_flag,
+                source or None,
+                match_mode,
+                match_pat,
+                region_indices,
+                region_names,
+                check_offline_media,
+            ],
             label=f"export regions -> {output_dir}",
             undo=False,
             timeout=600.0,

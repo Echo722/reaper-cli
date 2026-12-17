@@ -21,7 +21,7 @@ REAPER
 
 - **零第三方依赖、零额外组件**——纯 Python 3.12+ 标准库实现，不用 reapy、不开网络端口、不碰防火墙、无常驻后台守护进程，Python 与 REAPER 之间直接通过本地目录中的 JSON 文件通信。
 - **零闲置上下文开销**——内置 Agent Skill（[skills/reaper-cli/SKILL.md](skills/reaper-cli/SKILL.md)），平时不往对话里塞 50+ 工具的 JSON Schema，只在操控 REAPER 时按需调用并附带 ReaScript 实战避坑指南。
-- **双层工具设计**：50+ 个带类型校验与 `[read-only]` / `[write]` / `[destructive]` 标记的高层工具（工程/轨道/编辑/MIDI/混音/渲染/批量/音频 QC），加上 `reaper-cli eval`（`reaper_eval`）任意 Lua 逃生口。
+- **双层工具设计**：60 个带类型校验与 `[read-only]` / `[write]` / `[destructive]` 标记的高层工具（工程/轨道/编辑与按层返工/MIDI/混音/渲染与局部试听/批量按需导出/成品解码质检），加上 `reaper-cli eval`（`reaper_eval`）任意 Lua 逃生口。
 - **单步可撤销**——所有写操作自动包在单个 REAPER undo block（`ReaperCLI: <label>`）中，随时 `Ctrl+Z`。
 
 ## 快速开始
@@ -52,10 +52,11 @@ reaper-cli install-bridge --autostart
 [ReaperCLI] bridge listening @ <...>/Scripts/reaper_cli_bridge_data
 ```
 
-验证连通性：
+验证连通性（刚拉起 REAPER 时可加 `--wait` 等待桥接与指定 `--project` 就绪）：
 
 ```sh
 reaper-cli doctor
+reaper-cli doctor --wait --timeout 30
 ```
 
 ### 3. 安装 Agent Skill（一次性）
@@ -120,12 +121,12 @@ uv tool install https://github.com/Echo722/reaper-cli/archive/refs/heads/main.zi
 | 诊断 | `ping`, `bridge_status`, `reaper_eval` |
 | 工程 | `list_projects`, `open_project`, `get_project_info`, `list_tracks`, `list_regions`, `list_markers`, `list_items`, `new_project`, `save_project_as` |
 | 轨道 | `add_track`, `delete_track`, `rename_track`, `set_track_volume_db`, `set_track_pan`, `set_track_mute`, `set_track_solo`, `set_track_record_arm`, `set_track_color`, `set_track_folder_depth`, `select_tracks` |
-| 录音/编辑 | `play`, `stop`, `record`, `set_cursor`, `set_time_selection`, `clear_time_selection`, `insert_audio_items`, `split_items_at_time`, `move_selected_items`, `set_selected_item_fades`, `glue_selected_items`, `set_record_input`, `select_items_on_track` |
+| 录音/编辑 | `play`, `stop`, `record`, `set_cursor`, `set_time_selection`, `clear_time_selection`, `insert_audio_items`, `update_audio_items`, `delete_items`, `split_items_at_time`, `move_selected_items`, `set_selected_item_fades`, `glue_selected_items`, `set_record_input`, `select_items_on_track` |
 | MIDI | `insert_midi_item`, `insert_midi_notes`, `create_chord_progression`, `quantize_midi_item` |
 | 混音 | `add_fx`, `remove_fx`, `list_fx`, `set_fx_param`, `set_fx_enabled`, `set_master_volume_db` |
-| 渲染 | `render_with_current_settings`, `render`, `get_render_settings` |
+| 渲染 | `render_with_current_settings`, `render`, `render_preview`, `get_render_settings` |
 | 批量 | `batch_rename_items`, `batch_rename_regions`, `rename_regions`, `batch_export_regions`, `normalize_loudness`, `apply_template` |
-| 音频分析 / QC | `measure_items_loudness` |
+| 音频分析 / QC | `measure_items_loudness`, `verify_audio_files` |
 
 其余 ReaScript 操作均可通过 `reaper-cli eval`（`reaper_eval`）一行跑完，参考 [ReaScript API](https://www.reaper.fm/sdk/reascript/reascripthelp.html)。
 

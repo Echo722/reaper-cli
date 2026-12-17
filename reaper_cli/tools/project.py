@@ -281,8 +281,14 @@ def register(registry: ToolRegistry) -> None:
                     fx[j + 1] = fxname
                 end
                 local depth = reaper.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH")
+                local tguid = ""
+                if type(reaper.GetSetMediaTrackInfo_String) == "function" then
+                    local _, g = reaper.GetSetMediaTrackInfo_String(tr, "GUID", "", false)
+                    tguid = g or ""
+                end
                 out[i + 1] = {
                     index = i,
+                    track_guid = tguid,
                     name = name,
                     volume_db = (vol > 0) and (20 * math.log(vol, 10)) or -150,
                     pan = pan,
@@ -356,19 +362,71 @@ def register(registry: ToolRegistry) -> None:
 
     @registry.tool(
         description=(
-            "List media items in the project. Pass `track_index` (>=0) to limit "
-            "to one track or -1 (default) for all tracks. Set `selected_only=true` "
-            "to return only selected items."
+            "List media items in the project with stable `item_guid`, source slice info, "
+            "and persistent cue/layer tags (`cue_id`, `layer_id`, `role`, `peak_src_sec`, "
+            "`peak_timeline_sec`). Filter by `track_index` (>=0, or -1 for all tracks), "
+            "`selected_only`, `item_guid`, `cue_id`, `layer_id`, `region_index` (>=0), "
+            "or `region_name`."
         ),
         annotations=ANNOT_READ_ONLY,
     )
     async def list_items(
         track_index: int = -1,
         selected_only: bool = False,
+        cue_id: str = "",
+        layer_id: str = "",
+        item_guid: str = "",
+        region_index: int = -1,
+        region_name: str = "",
     ) -> list[dict[str, Any]]:
         code = r"""
-            local ti_arg = args[1]
-            local sel_only = args[2]
+            local ti_arg     = args[1]
+            local sel_only   = args[2]
+            local filt_cue   = args[3] or ""
+            local filt_layer = args[4] or ""
+            local filt_guid  = args[5] or ""
+            local rgn_idx    = args[6]
+            local rgn_name   = args[7] or ""
+
+            local rgn_windows = nil
+            if (rgn_idx and rgn_idx >= 0) or (rgn_name ~= "") then
+                rgn_windows = {}
+                local _, nm, nr = reaper.CountProjectMarkers(0)
+                for i = 0, nm + nr - 1 do
+                    local _, is_rgn, pos, rgnend, name, idx = reaper.EnumProjectMarkers3(0, i)
+                    if is_rgn then
+                        local idx_ok = (not rgn_idx or rgn_idx < 0) or (idx == rgn_idx)
+                        local name_ok = (rgn_name == "") or ((name or "") == rgn_name)
+                        if idx_ok and name_ok then
+                            rgn_windows[#rgn_windows + 1] = { pos, rgnend }
+                        end
+                    end
+                end
+                if #rgn_windows == 0 then
+                    error("no region matched filter")
+                end
+            end
+
+            local function overlaps_regions(pos, len)
+                if not rgn_windows then return true end
+                local item_end = pos + len
+                for _, w in ipairs(rgn_windows) do
+                    if len <= 0 then
+                        if pos >= w[1] - 1e-9 and pos <= w[2] + 1e-9 then return true end
+                    elseif item_end > w[1] + 1e-9 and pos < w[2] - 1e-9 then
+                        return true
+                    end
+                end
+                return false
+            end
+
+            local has_item_str = (type(reaper.GetSetMediaItemInfo_String) == "function")
+            local function get_item_str(it, key)
+                if not has_item_str then return "" end
+                local _, val = reaper.GetSetMediaItemInfo_String(it, key, "", false)
+                return val or ""
+            end
+
             local out = {}
 
             local function collect_track(tr, ti)
@@ -380,44 +438,103 @@ def register(registry: ToolRegistry) -> None:
                     if (not sel_only) or selected then
                         local pos = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
                         local len = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
-                        local muted = reaper.GetMediaItemInfo_Value(item, "B_MUTE") == 1
-                        local fi = reaper.GetMediaItemInfo_Value(item, "D_FADEINLEN")
-                        local fo = reaper.GetMediaItemInfo_Value(item, "D_FADEOUTLEN")
-                        local item_vol = reaper.GetMediaItemInfo_Value(item, "D_VOL")
+                        if overlaps_regions(pos, len) then
+                            local iguid = get_item_str(item, "GUID")
+                            local icue = get_item_str(item, "P_EXT:reaper_cli.cue_id")
+                            local ilayer = get_item_str(item, "P_EXT:reaper_cli.layer_id")
+                            local irole = get_item_str(item, "P_EXT:reaper_cli.role")
+                            local ipeak_s = get_item_str(item, "P_EXT:reaper_cli.peak_src_sec")
+                            local irate_s = get_item_str(item, "P_EXT:reaper_cli.base_rate")
+                            local ipitch_s = get_item_str(item, "P_EXT:reaper_cli.pitch_semitones")
 
-                        local take = reaper.GetActiveTake(item)
-                        local name = ""
-                        local is_midi = false
-                        local source_file = ""
-                        local eff_vol = item_vol
-                        if take then
-                            name = reaper.GetTakeName(take)
-                            is_midi = reaper.TakeIsMIDI(take)
-                            eff_vol = item_vol * math.abs(reaper.GetMediaItemTakeInfo_Value(take, "D_VOL"))
-                            if not is_midi then
-                                local src = reaper.GetMediaItemTake_Source(take)
-                                if src then
-                                    source_file = reaper.GetMediaSourceFileName(src) or ""
+                            local guid_ok = (filt_guid == "") or (iguid == filt_guid)
+                            local cue_ok = (filt_cue == "") or (icue == filt_cue)
+                            local layer_ok = (filt_layer == "") or (ilayer == filt_layer)
+
+                            if guid_ok and cue_ok and layer_ok then
+                                local muted = reaper.GetMediaItemInfo_Value(item, "B_MUTE") == 1
+                                local fi = reaper.GetMediaItemInfo_Value(item, "D_FADEINLEN")
+                                local fo = reaper.GetMediaItemInfo_Value(item, "D_FADEOUTLEN")
+                                local item_vol = reaper.GetMediaItemInfo_Value(item, "D_VOL")
+
+                                local take = reaper.GetActiveTake(item)
+                                local name = ""
+                                local is_midi = false
+                                local source_file = ""
+                                local eff_vol = item_vol
+                                local offs = 0.0
+                                local rate = 1.0
+                                local base_rate = 1.0
+                                local pan = 0.0
+                                local b_ppitch = false
+                                local pitch_semi = 0.0
+
+                                if take then
+                                    name = reaper.GetTakeName(take)
+                                    is_midi = reaper.TakeIsMIDI(take)
+                                    eff_vol = item_vol * math.abs(reaper.GetMediaItemTakeInfo_Value(take, "D_VOL"))
+                                    offs = reaper.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS")
+                                    rate = reaper.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE")
+                                    if rate <= 0 then rate = 1.0 end
+                                    pan = reaper.GetMediaItemTakeInfo_Value(take, "D_PAN")
+                                    b_ppitch = (reaper.GetMediaItemTakeInfo_Value(take, "B_PPITCH") == 1)
+                                    if b_ppitch then
+                                        base_rate = rate
+                                        pitch_semi = reaper.GetMediaItemTakeInfo_Value(take, "D_PITCH")
+                                    else
+                                        local ext_r = tonumber(irate_s)
+                                        local ext_p = tonumber(ipitch_s)
+                                        if ext_r ~= nil and ext_p ~= nil and math.abs((ext_r * (2.0 ^ (ext_p / 12.0))) - rate) < 1e-4 then
+                                            base_rate = ext_r
+                                            pitch_semi = ext_p
+                                        else
+                                            base_rate = rate
+                                            pitch_semi = 0.0
+                                        end
+                                    end
+                                    if not is_midi then
+                                        local src = reaper.GetMediaItemTake_Source(take)
+                                        if src then
+                                            source_file = reaper.GetMediaSourceFileName(src) or ""
+                                        end
+                                    end
                                 end
+
+                                local rec = {
+                                    item_guid = iguid,
+                                    track_index = ti,
+                                    track_name = tr_name,
+                                    item_index = ii,
+                                    name = name,
+                                    pos_sec = pos,
+                                    length_sec = len,
+                                    end_sec = pos + len,
+                                    src_start_sec = offs,
+                                    src_end_sec = offs + len * rate,
+                                    rate = base_rate,
+                                    playrate = rate,
+                                    pitch_semitones = pitch_semi,
+                                    preserve_pitch = b_ppitch,
+                                    pan = pan,
+                                    muted = muted,
+                                    selected = selected,
+                                    volume_db = (eff_vol > 0) and (20 * math.log(eff_vol, 10)) or -150,
+                                    fade_in_sec = fi,
+                                    fade_out_sec = fo,
+                                    is_midi = is_midi,
+                                    source_file = source_file,
+                                }
+                                if icue ~= "" then rec.cue_id = icue end
+                                if ilayer ~= "" then rec.layer_id = ilayer end
+                                if irole ~= "" then rec.role = irole end
+                                local pnum = tonumber(ipeak_s)
+                                if pnum ~= nil then
+                                    rec.peak_src_sec = pnum
+                                    rec.peak_timeline_sec = pos + ((pnum - offs) / rate)
+                                end
+                                out[#out + 1] = rec
                             end
                         end
-
-                        out[#out + 1] = {
-                            track_index = ti,
-                            track_name = tr_name,
-                            item_index = ii,
-                            name = name,
-                            pos_sec = pos,
-                            length_sec = len,
-                            end_sec = pos + len,
-                            muted = muted,
-                            selected = selected,
-                            volume_db = (eff_vol > 0) and (20 * math.log(eff_vol, 10)) or -150,
-                            fade_in_sec = fi,
-                            fade_out_sec = fo,
-                            is_midi = is_midi,
-                            source_file = source_file,
-                        }
                     end
                 end
             end
@@ -436,7 +553,15 @@ def register(registry: ToolRegistry) -> None:
         """
         return await eval_lua(
             code,
-            args=[track_index, selected_only],
+            args=[
+                track_index,
+                selected_only,
+                cue_id,
+                layer_id,
+                item_guid,
+                region_index,
+                region_name,
+            ],
             label="list_items",
             undo=False,
         )

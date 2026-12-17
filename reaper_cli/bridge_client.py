@@ -56,6 +56,10 @@ _project_ctx: contextvars.ContextVar[Any] = contextvars.ContextVar(
 class BridgeError(ToolError, RuntimeError):
     """Raised when the bridge returns ok=false or never responds."""
 
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details: dict[str, Any] = details or {}
+
 
 @dataclass
 class BridgeResponse:
@@ -258,6 +262,7 @@ def call_sync(
     timeout: float = DEFAULT_TIMEOUT,
     wait_if_busy: bool = True,
     max_busy_wait: float = MAX_BUSY_WAIT_SEC,
+    fast_fail_stale: bool = True,
     **fields: Any,
 ) -> BridgeResponse:
     """Send one request to the bridge and block until the response arrives."""
@@ -315,7 +320,12 @@ def call_sync(
         # 1. Fast-fail if bridge_state.json proves the bridge is stopped or has
         #    a stale idle heartbeat (REAPER closed, crashed, or paused on a modal
         #    dialog while idle) and showed zero state transitions during grace.
-        if last_state is not None and not saw_live_activity and now_mono >= grace_deadline:
+        if (
+            fast_fail_stale
+            and last_state is not None
+            and not saw_live_activity
+            and now_mono >= grace_deadline
+        ):
             st_name = last_state.get("state")
             if st_name == "stopped":
                 _cleanup_file(req_path)
@@ -385,6 +395,7 @@ async def call(
     timeout: float = DEFAULT_TIMEOUT,
     wait_if_busy: bool = True,
     max_busy_wait: float = MAX_BUSY_WAIT_SEC,
+    fast_fail_stale: bool = True,
     **fields: Any,
 ) -> BridgeResponse:
     """Async wrapper that runs call_sync in a worker thread."""
@@ -394,6 +405,7 @@ async def call(
         timeout=timeout,
         wait_if_busy=wait_if_busy,
         max_busy_wait=max_busy_wait,
+        fast_fail_stale=fast_fail_stale,
         **fields,
     )
 
@@ -439,3 +451,217 @@ async def ping(timeout: float = 5.0, *, wait_if_busy: bool = True) -> dict[str, 
     res = await call("ping", timeout=timeout, wait_if_busy=wait_if_busy)
     res.raise_for_error()
     return res.result
+
+
+_PROJECT_READINESS_PROBE_LUA = r"""
+    local cur_ptr, path = reaper.EnumProjects(-1, "")
+    local pid = ""
+    if reaper_cli and type(reaper_cli.project_id) == "function" then
+        pid = reaper_cli.project_id(cur_ptr)
+    else
+        pid = tostring(cur_ptr or "")
+    end
+    return {
+        project_id = pid,
+        project_path = path or "",
+        num_tracks = reaper.CountTracks(0),
+        length_sec = reaper.GetProjectLength(0),
+        sample_rate = reaper.GetSetProjectInfo(0, "PROJECT_SRATE", 0, false),
+    }
+"""
+
+
+def _describe_state_snapshot(st: dict[str, Any] | None) -> dict[str, Any]:
+    if not st:
+        return {"bridge_state": None, "heartbeat": None, "heartbeat_age_sec": None}
+    hb = st.get("heartbeat")
+    age: float | None = None
+    if isinstance(hb, (int, float)):
+        age = round(max(0.0, time.time() - float(hb)), 2)
+    return {
+        "bridge_state": st,
+        "state": st.get("state"),
+        "instance_id": st.get("instance_id"),
+        "heartbeat": hb,
+        "heartbeat_age_sec": age,
+    }
+
+
+def wait_for_bridge_sync(
+    timeout: float = 30.0,
+    *,
+    project: Any = _UNSET,
+    poll_interval: float = 0.25,
+    fast_fail_stale: bool = False,
+) -> dict[str, Any]:
+    """Wait until the in-REAPER Lua bridge responds (and, when a target project
+    is specified, until that project tab is open and readable).
+
+    Read-only: never mutates project state or creates undo blocks. On timeout,
+    preserves last-seen bridge heartbeat metadata and target project info in
+    `BridgeError.details` and the error message.
+    """
+    if timeout <= 0:
+        raise BridgeError(f"timeout must be > 0 (got {timeout})")
+
+    d, source = resolve_bridge_dir()
+    target_project = resolve_target_project(project)
+    start_mono = time.monotonic()
+    deadline = start_mono + timeout
+
+    ping_info: dict[str, Any] | None = None
+    last_project_err: str | None = None
+
+    while True:
+        now_mono = time.monotonic()
+        remaining = deadline - now_mono
+        if remaining <= 0:
+            break
+
+        if ping_info is None:
+            try:
+                res = call_sync(
+                    "ping",
+                    timeout=remaining,
+                    wait_if_busy=True,
+                    max_busy_wait=remaining,
+                    fast_fail_stale=fast_fail_stale,
+                )
+                res.raise_for_error()
+                ping_info = res.result if isinstance(res.result, dict) else {"pong": True}
+            except BridgeError as e:
+                if fast_fail_stale or time.monotonic() >= deadline:
+                    snap = _describe_state_snapshot(read_bridge_state(d))
+                    details = {
+                        "bridge_dir": str(d),
+                        "bridge_dir_source": source,
+                        "target_project": target_project,
+                        "bridge_ready": False,
+                        "project_ready": False if target_project else None,
+                        **snap,
+                    }
+                    hb_desc = (
+                        f"last heartbeat={snap['heartbeat']} ({snap['heartbeat_age_sec']}s ago, state={snap.get('state')!r})"
+                        if snap["heartbeat"] is not None
+                        else f"bridge_state={snap.get('state')!r}"
+                    )
+                    proj_desc = f", target_project={target_project!r}" if target_project else ""
+                    raise BridgeError(
+                        f"{e} [{hb_desc}{proj_desc}]",
+                        details=details,
+                    ) from e
+                time.sleep(min(poll_interval, max(0.01, deadline - time.monotonic())))
+                continue
+
+        if target_project is None:
+            return {
+                "ready": True,
+                "bridge_dir": str(d),
+                "bridge_dir_source": source,
+                "elapsed_sec": round(time.monotonic() - start_mono, 3),
+                "ping": ping_info,
+                "target_project": None,
+                "project": None,
+            }
+
+        rem_proj = max(0.1, deadline - time.monotonic())
+        try:
+            pres = call_sync(
+                "eval_project",
+                timeout=min(5.0, rem_proj),
+                wait_if_busy=True,
+                max_busy_wait=rem_proj,
+                fast_fail_stale=fast_fail_stale,
+                code=_PROJECT_READINESS_PROBE_LUA,
+                label="doctor_project_probe",
+                undo=False,
+                project=target_project,
+            )
+        except BridgeError as e:
+            last_project_err = str(e)
+            if fast_fail_stale or time.monotonic() >= deadline:
+                break
+            # Main thread may be temporarily blocked loading a large .rpp; re-verify
+            # bridge ping on the next iteration and keep waiting until deadline.
+            ping_info = None
+            time.sleep(min(poll_interval, max(0.01, deadline - time.monotonic())))
+            continue
+
+        if pres.ok:
+            return {
+                "ready": True,
+                "bridge_dir": str(d),
+                "bridge_dir_source": source,
+                "elapsed_sec": round(time.monotonic() - start_mono, 3),
+                "ping": ping_info,
+                "target_project": target_project,
+                "project": pres.result,
+            }
+
+        err_msg = pres.error or "unknown project probe error"
+        if "target project not found" not in err_msg:
+            snap = _describe_state_snapshot(read_bridge_state(d))
+            details = {
+                "bridge_dir": str(d),
+                "bridge_dir_source": source,
+                "target_project": target_project,
+                "bridge_ready": True,
+                "project_ready": False,
+                "ping": ping_info,
+                "project_error": err_msg,
+                **snap,
+            }
+            try:
+                pres.raise_for_error()
+            except BridgeError as fatal_err:
+                raise BridgeError(str(fatal_err), details=details) from fatal_err
+
+        last_project_err = err_msg
+        if fast_fail_stale or time.monotonic() >= deadline:
+            break
+        time.sleep(min(poll_interval, max(0.01, deadline - time.monotonic())))
+
+    snap = _describe_state_snapshot(read_bridge_state(d))
+    details = {
+        "bridge_dir": str(d),
+        "bridge_dir_source": source,
+        "target_project": target_project,
+        "bridge_ready": ping_info is not None,
+        "project_ready": False if target_project else (ping_info is not None),
+        "ping": ping_info,
+        "project_error": last_project_err,
+        **snap,
+    }
+    hb_desc = (
+        f"last heartbeat={snap['heartbeat']} ({snap['heartbeat_age_sec']}s ago, state={snap.get('state')!r})"
+        if snap["heartbeat"] is not None
+        else f"bridge_state={snap.get('state')!r}"
+    )
+    if ping_info is not None and target_project is not None:
+        raise BridgeError(
+            f"bridge is online, but target project {target_project!r} was not ready "
+            f"within {timeout:.1f}s ({last_project_err}) [{hb_desc}]",
+            details=details,
+        )
+    proj_desc = f", target_project={target_project!r}" if target_project else ""
+    raise BridgeError(
+        f"REAPER bridge not ready after {timeout:.1f}s [{hb_desc}{proj_desc}] (bridge dir: {d})",
+        details=details,
+    )
+
+
+async def wait_for_bridge(
+    timeout: float = 30.0,
+    *,
+    project: Any = _UNSET,
+    poll_interval: float = 0.25,
+    fast_fail_stale: bool = False,
+) -> dict[str, Any]:
+    """Async wrapper for `wait_for_bridge_sync`."""
+    return await asyncio.to_thread(
+        wait_for_bridge_sync,
+        timeout=timeout,
+        project=project,
+        poll_interval=poll_interval,
+        fast_fail_stale=fast_fail_stale,
+    )

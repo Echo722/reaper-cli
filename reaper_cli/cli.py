@@ -22,6 +22,36 @@ from typing import Any
 from reaper_cli import __version__
 
 
+def _configure_stdio_utf8() -> None:
+    """Ensure stdout/stderr emit UTF-8 on Windows consoles/pipes instead of GBK/CP1252."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        reconf = getattr(stream, "reconfigure", None)
+        if not callable(reconf):
+            continue
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc != "utf8":
+            try:
+                reconf(encoding="utf-8")
+            except (OSError, ValueError):
+                pass
+
+
+def _read_stdin_utf8() -> str:
+    """Read stdin strictly as UTF-8 (with BOM tolerance), bypassing locale ANSI
+    codepages (such as CP936/GBK on Windows PowerShell pipes)."""
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        raw_bytes = buf.read()
+        try:
+            return raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as e:
+            raise ValueError(
+                f"stdin is not valid UTF-8 ({e}); ensure piped input is UTF-8 encoded"
+            ) from e
+    return sys.stdin.read().lstrip("\ufeff")
+
+
 def _resolve_cli_project(args: argparse.Namespace) -> str | None:
     top = getattr(args, "project", None)
     sub = getattr(args, "sub_project", None)
@@ -56,22 +86,90 @@ def _cmd_install_skill(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_doctor(_args: argparse.Namespace) -> int:
+def _cmd_doctor(args: argparse.Namespace) -> int:
     from reaper_cli.bridge_client import (
         BridgeError,
         MAX_BUSY_WAIT_SEC,
         ping,
         read_bridge_state,
         resolve_bridge_dir,
+        wait_for_bridge_sync,
     )
 
+    try:
+        target_project = _resolve_cli_project(args)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+    wait_mode = bool(getattr(args, "wait", False))
+    emit_json = bool(getattr(args, "json", False))
+    raw_timeout = getattr(args, "timeout", None)
+    eff_timeout = float(raw_timeout) if raw_timeout is not None else (30.0 if wait_mode else 3.0)
+
     d, source = resolve_bridge_dir()
-    print(f"bridge data dir : {d}")
-    print(f"resolved via    : {source}")
-    print(f"dir exists      : {d.exists()}")
+
+    if wait_mode or target_project is not None:
+        try:
+            ready_kwargs: dict[str, Any] = {
+                "timeout": eff_timeout,
+                "fast_fail_stale": not wait_mode,
+            }
+            if target_project is not None:
+                ready_kwargs["project"] = target_project
+            report = wait_for_bridge_sync(**ready_kwargs)
+        except BridgeError as e:
+            if emit_json:
+                err_payload = {
+                    "ok": False,
+                    "ready": False,
+                    "error": str(e),
+                    "bridge_dir": str(d),
+                    "bridge_dir_source": source,
+                    "dir_exists": d.exists(),
+                    **e.details,
+                }
+                print(json.dumps(err_payload, indent=2, ensure_ascii=False))
+                return 1
+            print(f"bridge data dir : {d}")
+            print(f"resolved via    : {source}")
+            print(f"dir exists      : {d.exists()}")
+            if target_project:
+                print(f"target project  : {target_project}")
+            print("bridge running  : NO")
+            print(f"  {e}")
+            return 1
+
+        if emit_json:
+            print(json.dumps({"ok": True, **report}, indent=2, ensure_ascii=False))
+            return 0
+
+        info = report.get("ping") or {}
+        ver = info.get("bridge_version")
+        inst = info.get("instance_id")
+        meta = f"reaper time {info.get('time')}"
+        if ver is not None:
+            meta += f", protocol v{ver}"
+        if inst:
+            meta += f", instance {inst}"
+        if wait_mode:
+            meta += f", ready in {report.get('elapsed_sec', 0.0):.2f}s"
+
+        print(f"bridge data dir : {d}")
+        print(f"resolved via    : {source}")
+        print(f"dir exists      : {d.exists()}")
+        print(f"bridge running  : YES (pong, {meta})")
+        proj_info = report.get("project")
+        if isinstance(proj_info, dict):
+            ppath = proj_info.get("project_path") or "(unsaved)"
+            print(
+                f"project ready   : YES ({proj_info.get('project_id')} {ppath}, "
+                f"{proj_info.get('num_tracks')} tracks)"
+            )
+        return 0
 
     try:
-        info = asyncio.run(ping(timeout=3.0, wait_if_busy=False))
+        info = asyncio.run(ping(timeout=eff_timeout, wait_if_busy=False))
     except BridgeError as e:
         st = read_bridge_state(d)
         if st and st.get("state") == "busy":
@@ -80,12 +178,52 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
             if 0.0 <= age <= MAX_BUSY_WAIT_SEC:
                 label = st.get("label") or "request"
                 inst = st.get("instance_id") or "unknown"
+                if emit_json:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "ready": True,
+                                "busy": True,
+                                "bridge_dir": str(d),
+                                "bridge_dir_source": source,
+                                "bridge_state": st,
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 0
+                print(f"bridge data dir : {d}")
+                print(f"resolved via    : {source}")
+                print(f"dir exists      : {d.exists()}")
                 print(
                     f"bridge running  : YES (busy executing {label!r} for {age:.0f}s, "
                     f"instance {inst})"
                 )
                 return 0
 
+        if emit_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "ready": False,
+                        "error": str(e),
+                        "bridge_dir": str(d),
+                        "bridge_dir_source": source,
+                        "dir_exists": d.exists(),
+                        "bridge_state": st,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 1
+
+        print(f"bridge data dir : {d}")
+        print(f"resolved via    : {source}")
+        print(f"dir exists      : {d.exists()}")
         print("bridge running  : NO")
         print(f"  {e}")
         print()
@@ -96,6 +234,22 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         print("  - That <dir> must match the bridge data dir above.")
         return 1
 
+    if emit_json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "ready": True,
+                    "bridge_dir": str(d),
+                    "bridge_dir_source": source,
+                    "ping": info,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
     ver = info.get("bridge_version")
     inst = info.get("instance_id")
     meta = f"reaper time {info.get('time')}"
@@ -103,6 +257,9 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         meta += f", protocol v{ver}"
     if inst:
         meta += f", instance {inst}"
+    print(f"bridge data dir : {d}")
+    print(f"resolved via    : {source}")
+    print(f"dir exists      : {d.exists()}")
     print(f"bridge running  : YES (pong, {meta})")
     return 0
 
@@ -155,7 +312,7 @@ def _read_json_args(json_args: str | None, args_file: str | None) -> dict[str, A
         raise ValueError("pass either positional json_args or --args-file, not both")
 
     if args_file is not None:
-        raw = sys.stdin.read() if args_file == "-" else Path(args_file).read_text(encoding="utf-8-sig")
+        raw = _read_stdin_utf8() if args_file == "-" else Path(args_file).read_text(encoding="utf-8-sig")
     elif json_args is not None:
         raw = json_args
     else:
@@ -190,11 +347,11 @@ def _read_lua_source(code_arg: str | None, file_arg: str | None) -> str:
     if code_arg is not None and file_arg is not None:
         raise ValueError("pass either inline Lua code or --file, not both")
     if file_arg is not None:
-        src = sys.stdin.read() if file_arg == "-" else Path(file_arg).read_text(encoding="utf-8-sig")
+        src = _read_stdin_utf8() if file_arg == "-" else Path(file_arg).read_text(encoding="utf-8-sig")
     elif code_arg is not None:
         src = code_arg
     else:
-        src = sys.stdin.read()
+        src = _read_stdin_utf8()
     return src.lstrip("\ufeff")
 
 
@@ -302,7 +459,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="custom skills root directory (overrides --target)",
     )
 
-    sub.add_parser("doctor", help="diagnose bridge connectivity")
+    p_doctor = sub.add_parser("doctor", help="diagnose bridge connectivity (or --wait until ready)")
+    p_doctor.add_argument(
+        "-w",
+        "--wait",
+        action="store_true",
+        help="wait up to --timeout seconds for REAPER bridge (and optional --project) to become ready",
+    )
+    p_doctor.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="readiness timeout in seconds (default: 30.0 with --wait, 3.0 otherwise)",
+    )
+    p_doctor.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON diagnostics",
+    )
+    p_doctor.add_argument(
+        "-p",
+        "--project",
+        dest="sub_project",
+        default=None,
+        help=_PROJECT_HELP,
+    )
 
     p_tools = sub.add_parser("tools", help="list registered REAPER tools")
     p_tools.add_argument(
@@ -375,6 +556,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
+    _configure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:

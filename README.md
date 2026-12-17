@@ -22,7 +22,7 @@ Design highlights:
 - **Zero dependencies, no extra moving parts** — pure Python 3.12+ standard library, no reapy, no network ports, no firewall prompts, no background daemon processes. Python and REAPER talk through JSON files in a bridge directory.
 - **Zero idle context overhead** — ships with a bundled Agent Skill ([skills/reaper-cli/SKILL.md](skills/reaper-cli/SKILL.md)) containing workflows and ReaScript pitfalls instead of bloating every conversation turn with 50+ tool JSON schemas.
 - **Two layers of tools**:
-  - 50+ typed, discoverable, `[read-only]` / `[write]` / `[destructive]` tagged tools (project / tracks / editing / MIDI / mixing / render / batch / audio QC);
+  - 60 typed, discoverable, `[read-only]` / `[write]` / `[destructive]` tagged tools (project / tracks / editing & layer revision / MIDI / mixing / render & preview / batch / delivery QC);
   - `reaper-cli eval` (`reaper_eval`) as an escape hatch — run arbitrary Lua inside REAPER for anything not covered.
 - **Undoable** — every mutating tool is wrapped in a single REAPER undo block (`ReaperCLI: <label>`). Ctrl+Z works cleanly.
 
@@ -54,10 +54,11 @@ This auto-detects your REAPER install (portable installs: add `--reaper-dir "D:\
 [ReaperCLI] bridge listening @ <...>/Scripts/reaper_cli_bridge_data
 ```
 
-Verify end-to-end:
+Verify end-to-end (use `--wait` right after launching REAPER to wait until the bridge and optional `--project` are ready):
 
 ```sh
 reaper-cli doctor
+reaper-cli doctor --wait --timeout 30
 ```
 
 ### 3. Install the Agent Skill (once)
@@ -122,12 +123,12 @@ To update, run the same command with `--reinstall` added.
 | Diagnostics | `ping`, `bridge_status`, `reaper_eval` |
 | Project | `list_projects`, `open_project`, `get_project_info`, `list_tracks`, `list_regions`, `list_markers`, `list_items`, `new_project`, `save_project_as` |
 | Tracks | `add_track`, `delete_track`, `rename_track`, `set_track_volume_db`, `set_track_pan`, `set_track_mute`, `set_track_solo`, `set_track_record_arm`, `set_track_color`, `set_track_folder_depth`, `select_tracks` |
-| Record / edit | `play`, `stop`, `record`, `set_cursor`, `set_time_selection`, `clear_time_selection`, `insert_audio_items`, `split_items_at_time`, `move_selected_items`, `set_selected_item_fades`, `glue_selected_items`, `set_record_input`, `select_items_on_track` |
+| Record / edit | `play`, `stop`, `record`, `set_cursor`, `set_time_selection`, `clear_time_selection`, `insert_audio_items`, `update_audio_items`, `delete_items`, `split_items_at_time`, `move_selected_items`, `set_selected_item_fades`, `glue_selected_items`, `set_record_input`, `select_items_on_track` |
 | MIDI | `insert_midi_item`, `insert_midi_notes`, `create_chord_progression`, `quantize_midi_item` |
 | Mixing | `add_fx`, `remove_fx`, `list_fx`, `set_fx_param`, `set_fx_enabled`, `set_master_volume_db` |
-| Render | `render_with_current_settings`, `render`, `get_render_settings` |
+| Render | `render_with_current_settings`, `render`, `render_preview`, `get_render_settings` |
 | Batch | `batch_rename_items`, `batch_rename_regions`, `rename_regions`, `batch_export_regions`, `normalize_loudness`, `apply_template` |
-| Analysis / QC | `measure_items_loudness` |
+| Analysis / QC | `measure_items_loudness`, `verify_audio_files` |
 
 `reaper-cli eval` (`reaper_eval`) covers anything else via the [ReaScript API](https://www.reaper.fm/sdk/reascript/reascripthelp.html).
 

@@ -311,3 +311,149 @@ def test_eval_lua_project_targeting_and_outdated_bridge_guard(bridge_dir, monkey
         with pytest.raises(BridgeError, match="install-bridge"):
             asyncio.run(eval_lua("return 1", project="proj:OUTDATED"))
 
+
+def test_wait_for_bridge_survives_stopped_state_and_waits_for_project(bridge_dir):
+    from reaper_cli.bridge_client import wait_for_bridge_sync
+
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    state_file = bridge_dir / BRIDGE_STATE_FILENAME
+    old_hb = int(time.time()) - 120
+    state_file.write_text(
+        json.dumps({
+            "bridge_version": 2,
+            "instance_id": "old_dead",
+            "state": "stopped",
+            "heartbeat": old_hb,
+            "seq": 9,
+        }),
+        encoding="utf-8",
+    )
+
+    project_opened = threading.Event()
+    bridge_started = threading.Event()
+
+    def delayed_startup():
+        time.sleep(0.25)
+        state_file.write_text(
+            json.dumps({
+                "bridge_version": 2,
+                "instance_id": "fresh_inst",
+                "state": "idle",
+                "heartbeat": int(time.time()),
+                "seq": 1,
+            }),
+            encoding="utf-8",
+        )
+        bridge_started.set()
+        time.sleep(0.25)
+        project_opened.set()
+
+    def respond(req):
+        if not bridge_started.is_set():
+            time.sleep(0.3)
+        if req["kind"] == "ping":
+            return {
+                "ok": True,
+                "result": {"pong": True, "time": 1.5, "bridge_version": 2, "instance_id": "fresh_inst"},
+            }
+        if req["kind"] == "eval_project":
+            assert req.get("undo") is False  # strictly read-only probe
+            if not project_opened.is_set():
+                return {"ok": False, "error": 'target project not found: "D:/SFX/Main.rpp"'}
+            return {
+                "ok": True,
+                "result": {
+                    "project_id": "proj:00AABBCC",
+                    "project_path": "D:/SFX/Main.rpp",
+                    "num_tracks": 18,
+                    "length_sec": 42.0,
+                    "sample_rate": 48000,
+                },
+            }
+        return {"ok": False, "error": "unexpected kind"}
+
+    t = threading.Thread(target=delayed_startup, daemon=True)
+    t.start()
+    with FakeBridge(bridge_dir, respond):
+        report = wait_for_bridge_sync(timeout=5.0, project="D:/SFX/Main.rpp", poll_interval=0.05)
+    t.join(timeout=2)
+
+    assert report["ready"] is True
+    assert report["ping"]["instance_id"] == "fresh_inst"
+    assert report["project"]["project_id"] == "proj:00AABBCC"
+    assert report["project"]["num_tracks"] == 18
+
+
+def test_wait_for_bridge_timeout_preserves_heartbeat_and_target_project(bridge_dir):
+    from reaper_cli.bridge_client import wait_for_bridge_sync
+
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    stale_hb = int(time.time()) - 45
+    (bridge_dir / BRIDGE_STATE_FILENAME).write_text(
+        json.dumps({
+            "bridge_version": 2,
+            "instance_id": "stale_inst",
+            "state": "idle",
+            "heartbeat": stale_hb,
+            "seq": 3,
+        }),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(BridgeError) as ei:
+        wait_for_bridge_sync(timeout=0.3, project="D:/SFX/Loading.rpp", poll_interval=0.05)
+
+    err = ei.value
+    assert "D:/SFX/Loading.rpp" in str(err)
+    assert str(stale_hb) in str(err)
+    assert err.details["target_project"] == "D:/SFX/Loading.rpp"
+    assert err.details["heartbeat"] == stale_hb
+    assert err.details["bridge_ready"] is False
+
+
+def test_wait_for_bridge_retries_when_project_probe_times_out_mid_load(bridge_dir, monkeypatch):
+    """If ping succeeds right after REAPER starts, and loading a large .rpp
+    subsequently blocks REAPER's main thread longer than a single project-probe
+    sub-timeout, wait_for_bridge_sync must catch BridgeError and keep waiting
+    until the overall deadline."""
+    from reaper_cli.bridge_client import wait_for_bridge_sync
+
+    orig_call_sync = bridge_client.call_sync
+    eval_attempts = 0
+
+    def flaky_call_sync(kind: str, **kwargs):
+        nonlocal eval_attempts
+        if kind == "ping":
+            return bridge_client.BridgeResponse(
+                ok=True,
+                result={"pong": True, "time": 2.0, "bridge_version": 2, "instance_id": "inst_load"},
+                error=None,
+                console="",
+                bridge_version=2,
+            )
+        if kind == "eval_project":
+            eval_attempts += 1
+            if eval_attempts == 1:
+                raise BridgeError("timeout after 5.0s waiting for bridge response")
+            return bridge_client.BridgeResponse(
+                ok=True,
+                result={
+                    "project_id": "proj:LOADED",
+                    "project_path": "D:/SFX/Heavy.rpp",
+                    "num_tracks": 113,
+                    "length_sec": 90.0,
+                    "sample_rate": 48000,
+                },
+                error=None,
+                console="",
+                bridge_version=2,
+            )
+        return orig_call_sync(kind, **kwargs)
+
+    monkeypatch.setattr(bridge_client, "call_sync", flaky_call_sync)
+    report = wait_for_bridge_sync(timeout=15.0, project="D:/SFX/Heavy.rpp", poll_interval=0.01)
+    assert eval_attempts == 2
+    assert report["ready"] is True
+    assert report["project"]["num_tracks"] == 113
+
+
